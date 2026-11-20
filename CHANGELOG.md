@@ -13,7 +13,8 @@ All notable changes to `review-pr` are documented in this file. The project foll
   confirmed findings of the first run's final synthesis as a draft gold list, each naming the
   golden primary records it came from by source, reviewer and own id. Each run is a numbered
   source with its handle map kept. Runs of another head or merge base, runs still in progress and a
-  fixture inside the reviews directory are refused.
+  fixture inside the reviews directory are refused. A later `--from` may name a repetition of an
+  earlier bench, whose candidate then becomes a golden reviewer, as a reference for the next ones.
 - `review-pr bench <fixture> --agent <name>...` measures a candidate reviewer offline: for each
   repetition (`--repeat`), its primary review and its cross-review of the golden primaries
   (`--golden` narrows them, `--phase` runs one), with prompts built from the fixture and no GitHub

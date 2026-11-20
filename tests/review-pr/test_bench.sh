@@ -330,6 +330,48 @@ assert_file_not_exists "$suite_root/bench-dry/gamma/rep-1/bench-gamma.md" 'and s
 assert_eq 'prompt-only' "$(jq -r '.results[0].primary.status' "$suite_root/bench-dry/bench.json")" 'and says so'
 assert_eq "$(git -C "$checkout" rev-parse main)" "$(git -C "$checkout" rev-parse HEAD)" 'and does not switch the checkout'
 
+# A bench repetition can be a source too: its candidate becomes a golden reviewer
+# that later candidates are measured against.
+with_gamma="$suite_root/fixtures/with-gamma"
+"$repo_root/bin/review-pr" --config "$config" bench-fixture "$with_gamma" --from "$run_dir" --from "$output/gamma/rep-1" \
+    >/dev/null 2>"$suite_root/err" || { cat "$suite_root/err" >&2; fail 'a bench repetition is accepted as a source'; }
+assert_eq 'alpha:s1,beta:s1,gamma:s2' "$(jq -r '[.golden[] | .agent + ":" + .source] | join(",")' "$with_gamma/fixture.json")" \
+    'a bench repetition adds its candidate as a golden reviewer of its own source'
+assert_eq 'bench' "$(jq -r '.sources[1].kind' "$with_gamma/fixture.json")" 'and the source says it is a bench result'
+assert_eq 'Gamma' "$(jq -r '.golden[2].label' "$with_gamma/fixture.json")" 'with the label the bench recorded'
+assert_eq 'alpha,beta' "$(jq -r '.golden[2].cross_review.reviewed | join(",")' "$with_gamma/fixture.json")" \
+    'its cross-review names the golden primaries the bench gave it'
+assert_eq 'alpha:F-001' \
+    "$(jq -r '."alpha r01".source_id' "$with_gamma/$(jq -r '.golden[2].cross_review.handles' "$with_gamma/fixture.json")")" \
+    "and keeps that bench's handle map"
+assert_file_exists "$with_gamma/golden/primary/gamma-findings.json" 'the candidate primary findings are copied as golden'
+PATH="$offline_bin:$PATH" "$repo_root/bin/review-pr" --config "$config" bench "$with_gamma" --agent epsilon --dry-run \
+    --output "$suite_root/bench-with-gamma" >/dev/null 2>&1
+assert_true 'the next candidate cross-reviews the bench-made golden primary as well' \
+    grep -Fq '===== BEGIN CANONICAL PRIMARY FINDINGS: gamma =====' "$suite_root/bench-with-gamma/epsilon/rep-1/bench-cross-epsilon-prompt.txt"
+assert_eq "$(jq -r '.merge_base_sha' "$fixture/fixture.json")" "$(jq -r '.merge_base_sha' "$output/bench.json")" \
+    'bench.json records the merge base it reviewed on'
+
+set +e
+"$repo_root/bin/review-pr" --config "$config" bench-fixture "$suite_root/fixtures/bench-first" --from "$output/gamma/rep-1" \
+    >/dev/null 2>"$suite_root/err"
+status=$?
+set -e
+assert_eq 1 "$status" 'a bench repetition cannot be the first source'
+assert_file_contains "$suite_root/err" 'pull-request state' 'because it lacks the pull-request state'
+set +e
+"$repo_root/bin/review-pr" --config "$config" bench-fixture "$suite_root/fixtures/from-dry" --from "$run_dir" \
+    --from "$suite_root/bench-dry/gamma/rep-1" >/dev/null 2>"$suite_root/err"
+status=$?
+set -e
+assert_eq 1 "$status" 'a dry-run repetition is refused as a source'
+set +e
+"$repo_root/bin/review-pr" --config "$config" bench-fixture "$suite_root/fixtures/gamma-twice" --from "$run_dir=alpha" \
+    --from "$output/gamma/rep-1" --from "$suite_root/bench-2/gamma/rep-1" >/dev/null 2>"$suite_root/err"
+status=$?
+set -e
+assert_eq 1 "$status" 'a cross-only repetition has no primary review to give'
+
 # Refusals.
 expect_refusal() {
     local description=$1 pattern=$2 status
