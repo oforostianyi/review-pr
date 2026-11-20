@@ -875,7 +875,7 @@ inspection.
 
 ## Report layout
 
-The root of `reviews_directory` holds `run-history.jsonl`, an append-only log of every run across every configured repository, so "what ran last night" is one file rather than a walk through review directories. Each run appends two lines: one when it starts and one when it ends. Both are written, because a run that was interrupted, or refused once it had started (nothing to review, the same head again), would otherwise leave no trace at all; a run refused before it starts, for its configuration, its arguments or the Codex quota, is not recorded, and the end record is appended from the exit path so it survives a failure, a `die`, or Ctrl+C. A record carries the time, pull request, repository, mode (`full`, `resume`, `rerun-final`), review id, run timestamp, exit status, duration, the `review-pr` version, the configuration file, and the process id. `findings`, `quota`, `prune`, `stats`, `bench`, `bench-fixture`, `contract-test`, and `--show-config` are not runs and are not logged. The first run creates the file, and the reviews directory if needed, and `prune` reads it to tell whether a review is still running.
+The root of `reviews_directory` holds `run-history.jsonl`, an append-only log of every run across every configured repository, so "what ran last night" is one file rather than a walk through review directories. Each run appends two lines: one when it starts and one when it ends. Both are written, because a run that was interrupted, or refused once it had started (nothing to review, the same head again), would otherwise leave no trace at all; a run refused before it starts, for its configuration, its arguments or the Codex quota, is not recorded, and the end record is appended from the exit path so it survives a failure, a `die`, or Ctrl+C. A record carries the time, pull request, repository, mode (`full`, `resume`, `rerun-final`), review id, run timestamp, exit status, duration, the `review-pr` version, the configuration file, and the process id. `findings`, `quota`, `prune`, `stats`, `bench`, `bench-fixture`, `bench-judge`, `bench-score`, `contract-test`, and `--show-config` are not runs and are not logged. The first run creates the file, and the reviews directory if needed, and `prune` reads it to tell whether a review is still running.
 
 ```bash
 jq -r 'select(.event=="finished") | "\(.at) \(.repository)#\(.pr) \(.mode) exit=\(.exit_status) \(.duration_seconds)s"' \
@@ -1123,6 +1123,28 @@ The candidate must be an agent configured under `agents`, enabled or not, and mu
 ```
 
 A phase's `status` is `complete`, `failed`, or `partial` for a cross-review that left some golden records unanswered (a salvaged stream can); `coverage` gives the records answered and expected, and `diagnostics` names the files of failed attempts, repairs and salvage the phase left. A usage summary that is missing or does not parse leaves the model and tokens `null`. To score a repetition, match its primary findings against `gold.json`, and resolve its cross-review's `source_refs` through `handles.json`, by `"<agent> <source_id>"`, to the golden primary records; a `found_by` entry in `gold.json` with the same `source`, `agent` and `source_id` says which gold finding one is. `bench` exits with status 1 when a repetition failed or was partial, after writing everything else. Neither subcommand is a run: they are not recorded in the run history, take no pull-request target, and cannot be combined with another subcommand or with `--show-config`, `--run`, `--rerun-final`, `--force`, `--same-head` or `--reviewers`. `--from` is accepted only with `bench-fixture`; `--golden`, `--repeat` and `--dry-run` only with `bench`; `--agent`, `--phase` and `--output` with `bench` and `contract-test`.
+
+### Scoring a bench: ledger, judge and score
+
+How many gold findings a candidate finds is half of how it reviews. The other half is how it judges the findings of others: whether it confirms the real ones, rejects the false ones, and moves their severity up or down -- and whether, beside stronger reviewers, it still adds something they miss. `bench-score` compares every reviewer of a fixture on all of these at once:
+
+```bash
+review-pr bench-judge ~/review-pr-bench/repository-123 --agent claude-fable   # place the unplaced records
+review-pr bench-score ~/review-pr-bench/repository-123                         # compare
+review-pr bench-score ~/review-pr-bench/repository-123 --json
+```
+
+**The ledger** (`ledger.json` in the fixture) says what every primary record is -- a golden reviewer's, keyed `<source> <agent> <source_id>`, or a candidate's, keyed `<run>/<agent>/rep-<n> <source_id>` (a repetition that became a golden source goes by its golden key): `gold` with the gold ids it covers, `true` (a real defect the gold list does not hold yet, with its `severity`), `false`, or `uncertain`. Each entry says `by` whom (`gold`, `final`, `judge:<agent>`, or a person) and whether it was `reviewed`. Most of it needs no judge: a record a gold finding names in `found_by` is that gold finding, and a record of the first source that its final synthesis rejected or left uncertain is `false` or `uncertain` (`bench-fixture` keeps that synthesis as `sources/s1-<run>-final-findings.json`). The gold list wins over the ledger, and the ledger over the final synthesis; `bench-score` merges the seeds in memory and writes nothing.
+
+**bench-judge** has one strong agent place every record without an entry: the golden reviewers' and those of every bench repetition kept in `<fixture>/runs/`. It reads the code at the fixture head in the dedicated checkout, under the run lock, and returns one line per record: the gold ids it matches, or whether it is real, false or uncertain, with a short note. Its entries go into the ledger marked `reviewed: false`, for a person to read and correct -- set `reviewed` to `true`, or change the verdict -- and its prompt, answer and usage stay in `<fixture>/judge/<timestamp>-XXXX/`. A line that does not place a listed record is left out, and that record waits for the next run. `--dry-run` writes the prompt only. A real defect the judge found outside the gold list is a candidate for the gold list itself: add it there with its `found_by`, and it becomes a gold finding for every reviewer.
+
+**bench-score** prints three tables for the golden reviewers that came from runs and for every bench repetition in `<fixture>/runs/` (a bench written elsewhere with `--output` is not read):
+
+- *Primary review:* recall per severity and of the whole gold list; severity against the gold one (`=` exact, `^` over, `v` under); records outside the gold list (`T` real, `F` false, `U` uncertain, `?` not yet placed); and the gold findings no other golden reviewer found (sole) or only one did (rare) -- what this reviewer adds to the others.
+- *Cross-review:* of the golden records it judged, how many real (gold) ones it confirmed, left uncertain or rejected, and with what severity; how many false ones it rejected, left uncertain or confirmed; and how it judged real records outside the gold list and uncertain ones. `?` counts records not yet placed; `Out` counts records a golden cross-review judged that the fixture does not hold.
+- *Cost:* minutes and tokens of each bench repetition.
+
+`--json` prints the same figures with every list behind them (the gold ids missed, sole and rare, the per-severity counts).
 
 ## Add an agent without writing code
 

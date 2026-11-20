@@ -88,7 +88,7 @@ refused 'stats with --run' 'stats cannot be combined with PR workflow options' s
 refused 'stats with --reviewers' '--reviewers applies to a new review' stats --reviewers alpha
 refused 'two subcommands' 'Only one subcommand at a time' prune stats
 refused 'a stats filter elsewhere' '--since, --until and --repo are only valid for the stats subcommand' prune --since 2026-11-01
-refused '--json elsewhere' '--json is only valid for the quota and stats subcommands' findings --json 123
+refused '--json elsewhere' '--json is only valid for the quota, stats and bench-score subcommands' findings --json 123
 
 # Fixture runs. make_run names the run every following write_* call adds to.
 make_run() {

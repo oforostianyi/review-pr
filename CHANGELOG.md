@@ -23,6 +23,16 @@ All notable changes to `review-pr` are documented in this file. The project foll
   coverage of the golden records, recovery diagnostics, tokens), a `bench.json` summary and a
   `handles.json` that maps each cited `<agent> <handle>` back to its golden record. A cross-review
   that left golden records unanswered is `partial`. `--dry-run` writes the prompts only.
+- `review-pr bench-score <fixture> [--json]` compares every reviewer of a fixture -- its golden
+  reviewers and every bench repetition kept in it -- on what it finds and on how it judges others:
+  recall per severity, severity against the gold list, records outside it (real, false,
+  uncertain), the gold findings it alone or nearly alone found, and, in its cross-review, the real
+  records it confirmed or rejected, the false ones it rejected or confirmed, and the severity it
+  gave them. It reads a ledger (`ledger.json`) that says what every primary record is, seeded from
+  the gold list and the first source's final synthesis.
+- `review-pr bench-judge <fixture> --agent <name>` has one strong agent place the records the
+  ledger does not cover yet, reading the code at the fixture head, and adds its entries marked as
+  not reviewed, for a person to correct.
 
 ## [1.32.1] - 2026-12-27
 

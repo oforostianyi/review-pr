@@ -372,6 +372,90 @@ status=$?
 set -e
 assert_eq 1 "$status" 'a cross-only repetition has no primary review to give'
 
+# --- bench-score and bench-judge ----------------------------------------------
+# The ledger is seeded from the gold list and the first source's final synthesis,
+# so the golden reviewers are scored before any judge has run. bench-score reads
+# the benches kept in the fixture, the default output.
+PATH="$offline_bin:$PATH" "$repo_root/bin/review-pr" --config "$config" bench "$fixture" --agent gamma \
+    >"$suite_root/bench-default.out" 2>/dev/null
+scored_run=$(jq -r '.timestamp' "$(tail -n 1 "$suite_root/bench-default.out")")
+assert_eq "$fixture/runs/$scored_run/bench.json" "$(tail -n 1 "$suite_root/bench-default.out")" 'bench keeps its output in the fixture by default'
+score_json="$suite_root/score.json"
+"$repo_root/bin/review-pr" --config "$config" bench-score "$fixture" --json >"$score_json" 2>"$suite_root/err" \
+    || { cat "$suite_root/err" >&2; fail 'bench-score reads a fixture'; }
+assert_file_exists "$fixture/sources/s1-$(jq -r '.timestamp' "$manifest")-final-findings.json" \
+    "the fixture keeps the first source's final synthesis to seed the ledger"
+assert_eq "$(jq -r '.findings | length' "$fixture/gold.json")" "$(jq -r '.gold.total' "$score_json")" 'bench-score counts the gold list'
+assert_eq '1' "$(jq -r '[.reviewers[] | select(.name == "alpha" and .kind == "golden")][0].primary.gold_found' "$score_json")" \
+    "a golden reviewer's primary record named in found_by counts as the gold finding it is"
+assert_eq '1' "$(jq -r '[.reviewers[] | select(.name == "gamma" and .kind == "bench")][0].primary.extra.unjudged' "$score_json")" \
+    "a candidate's record nobody judged is counted as unjudged, not as a miss or a false finding"
+assert_eq 'alpha' "$(jq -r '[.reviewers[] | select(.name == "gamma" and .kind == "bench")][0].primary.missed | length | if . >= 1 then "alpha" else "none" end' "$score_json")" \
+    'and the gold it did not reach is listed as missed'
+assert_eq '2' "$(jq -r '[.reviewers[] | select(.name == "gamma" and .kind == "bench")][0].cross_review.gold.CONFIRMED' "$score_json")" \
+    "a candidate's confirmations of the golden records of a gold finding are counted by the ledger, one per record"
+"$repo_root/bin/review-pr" --config "$config" bench-score "$fixture" >"$suite_root/score.txt" 2>&1
+assert_file_contains "$suite_root/score.txt" 'Cross-review: how it judges the golden records' 'bench-score prints a table by default'
+assert_file_not_exists "$fixture/ledger.json" 'and writes nothing: the ledger is seeded in memory'
+
+# A judge that places every item it is given as the first gold finding, and adds
+# one line that is not a valid placement, which is left out.
+{
+    printf '#!/usr/bin/env bash\n'
+    printf 'prompt=$(cat)\n'
+    printf 'gold=$(awk %s <<<"$prompt" | head -n 1)\n' "'/^===== BEGIN GOLD FINDINGS =====\$/{getline; print; exit}'"
+    printf 'gold_id=$(jq -r .id <<<"$gold")\n'
+    printf 'awk %s <<<"$prompt" | jq -c --arg g "$gold_id" %s\n' \
+        "'/^===== BEGIN ITEMS =====\$/{inside=1; next} /^===== END ITEMS =====\$/{inside=0} inside'" \
+        "'{key, verdict: \"gold\", gold: [\$g], severity: null, note: \"same defect\"}'"
+    printf 'printf %s\n' "'{\"key\": \"nobody\", \"verdict\": \"gold\", \"gold\": [\"G99\"]}\\n'"
+    printf '[[ -z "${REVIEW_PR_USAGE_JSON:-}" ]] || printf %s >"$REVIEW_PR_USAGE_JSON"\n' "'{\"model\": \"mock-judge\"}\\n'"
+} >"$suite_root/judge-runner.sh"
+chmod +x "$suite_root/judge-runner.sh"
+jq --arg runner "$suite_root/judge-runner.sh" '.agents.judge = {label: "Judge", enabled: false, model: "mock-judge", runner: $runner}' \
+    "$config" >"$config.tmp"
+mv -- "$config.tmp" "$config"
+
+PATH="$offline_bin:$PATH" "$repo_root/bin/review-pr" --config "$config" bench-judge "$fixture" --agent judge --dry-run \
+    >"$suite_root/judge-dry.out" 2>&1 || { cat "$suite_root/judge-dry.out" >&2; fail 'bench-judge --dry-run writes the prompt'; }
+judge_prompt=$(tail -n 1 "$suite_root/judge-dry.out")
+assert_file_contains "$judge_prompt" '===== BEGIN ITEMS =====' 'bench-judge --dry-run writes the prompt with the records to place'
+assert_true 'the items are the records without a ledger entry, the candidates among them' \
+    grep -Fq "\"key\":\"${scored_run}/gamma/rep-1" "$judge_prompt"
+assert_file_not_exists "$fixture/ledger.json" 'and does not touch the ledger'
+
+PATH="$offline_bin:$PATH" "$repo_root/bin/review-pr" --config "$config" bench-judge "$fixture" --agent judge \
+    >"$suite_root/judge.out" 2>"$suite_root/judge.err" || { cat "$suite_root/judge.err" >&2; fail 'bench-judge runs the judge'; }
+assert_file_exists "$fixture/ledger.json" 'bench-judge writes the ledger'
+assert_eq 600 "$(stat -c '%a' "$fixture/ledger.json" 2>/dev/null || stat -f '%Lp' "$fixture/ledger.json")" 'which is private'
+assert_eq 'judge:judge false' \
+    "$(jq -r --arg k "${scored_run}/gamma/rep-1 gamma:F-001" '.entries[$k] | "\(.by) \(.reviewed)"' "$fixture/ledger.json")" \
+    "a judged record says who placed it and that nobody has reviewed it yet"
+assert_eq 'null' "$(jq -r '.entries.nobody' "$fixture/ledger.json")" 'a placement of an item that was not asked for is left out'
+assert_eq 'gold true' "$(jq -r '[.entries[] | select(.by == "gold")][0] | "\(.verdict) \(.reviewed)"' "$fixture/ledger.json")" \
+    'the seeded entries from the gold list are kept as reviewed'
+"$repo_root/bin/review-pr" --config "$config" bench-score "$fixture" --json >"$score_json" 2>/dev/null
+assert_eq '0' "$(jq -r '[.reviewers[] | select(.name == "gamma" and .kind == "bench")][0].primary.extra.unjudged' "$score_json")" \
+    'after the judge the candidate record is placed'
+assert_eq '1' "$(jq -r '[.reviewers[] | select(.name == "gamma" and .kind == "bench")][0].primary.gold_found' "$score_json")" \
+    'and counts as the gold finding the judge matched'
+PATH="$offline_bin:$PATH" "$repo_root/bin/review-pr" --config "$config" bench-judge "$fixture" --agent judge >/dev/null 2>"$suite_root/err"
+assert_file_contains "$suite_root/err" 'nothing to judge' 'a second judge run finds nothing left to place'
+
+expect_judge_refusal() {
+    local description=$1 pattern=$2 status
+    shift 2
+    set +e
+    "$repo_root/bin/review-pr" --config "$config" "$@" >/dev/null 2>"$suite_root/err"
+    status=$?
+    set -e
+    assert_eq 1 "$status" "$description"
+    assert_file_contains "$suite_root/err" "$pattern" "${description}: the message says why"
+}
+expect_judge_refusal 'bench-judge takes exactly one judge' 'exactly one judge' bench-judge "$fixture" --agent judge --agent gamma
+expect_judge_refusal 'bench-score takes no agent' 'only valid with contract-test, bench or bench-judge' bench-score "$fixture" --agent judge
+expect_judge_refusal '--json belongs to the reading subcommands' 'only valid for the quota, stats and bench-score' bench-judge "$fixture" --agent judge --json
+
 # Refusals.
 expect_refusal() {
     local description=$1 pattern=$2 status
