@@ -875,7 +875,7 @@ inspection.
 
 ## Report layout
 
-The root of `reviews_directory` holds `run-history.jsonl`, an append-only log of every run across every configured repository, so "what ran last night" is one file rather than a walk through review directories. Each run appends two lines: one when it starts and one when it ends. Both are written, because a run that was interrupted, or refused once it had started (nothing to review, the same head again), would otherwise leave no trace at all; a run refused before it starts, for its configuration, its arguments or the Codex quota, is not recorded, and the end record is appended from the exit path so it survives a failure, a `die`, or Ctrl+C. A record carries the time, pull request, repository, mode (`full`, `resume`, `rerun-final`), review id, run timestamp, exit status, duration, the `review-pr` version, the configuration file, and the process id. `findings`, `quota`, `prune`, `stats`, `contract-test`, and `--show-config` are not runs and are not logged. The first run creates the file, and the reviews directory if needed, and `prune` reads it to tell whether a review is still running.
+The root of `reviews_directory` holds `run-history.jsonl`, an append-only log of every run across every configured repository, so "what ran last night" is one file rather than a walk through review directories. Each run appends two lines: one when it starts and one when it ends. Both are written, because a run that was interrupted, or refused once it had started (nothing to review, the same head again), would otherwise leave no trace at all; a run refused before it starts, for its configuration, its arguments or the Codex quota, is not recorded, and the end record is appended from the exit path so it survives a failure, a `die`, or Ctrl+C. A record carries the time, pull request, repository, mode (`full`, `resume`, `rerun-final`), review id, run timestamp, exit status, duration, the `review-pr` version, the configuration file, and the process id. `findings`, `quota`, `prune`, `stats`, `bench`, `bench-fixture`, `contract-test`, and `--show-config` are not runs and are not logged. The first run creates the file, and the reviews directory if needed, and `prune` reads it to tell whether a review is still running.
 
 ```bash
 jq -r 'select(.event=="finished") | "\(.at) \(.repository)#\(.pr) \(.mode) exit=\(.exit_status) \(.duration_seconds)s"' \
@@ -1069,6 +1069,57 @@ A run counts when it has a complete structured final synthesis whose findings na
 `--since` and `--until` take a date as `YYYY-MM-DD`, are inclusive, and compare with the date in the run's own timestamp. `--repo` takes a GitHub repository as `owner/name` and keeps the runs stored in that repository's folder whose manifest does not name another one. `--json` prints the same figures as one object: `schema_version`, the `filters` in force, `runs` (`counted`, `skipped`), the `period` of the counted runs, and `reviewers`, each with `model`, `effort`, `agents`, `runs`, `by_severity` (`P0` to `P3` with `total`, `sole`, `shared`, `uncertain`, `rejected`, and `none` with `uncertain` and `rejected`), `total`, `unresolved`, `unaccounted`, `precision` (a whole percentage, `null` when nothing was raised), and `tokens` (`total`, `per_run`, `runs_without_usage`).
 
 The command only reads: it starts no agent, needs neither `gh` nor a checkout, writes nothing, is not recorded in the run history, and can run while a review is running. It reads each run with one `jq` process, several runs at a time (one per processor, eight at most), so a history of several hundred runs takes a second or two, and a period given with `--since` proportionally less. `prune` does not remove anything it reads. `stats` takes no pull-request target and cannot be combined with another subcommand or with `--show-config`, `--run`, `--rerun-final`, `--force`, `--same-head` or `--reviewers`; `--since`, `--until` and `--repo` are accepted only with `stats`, and `--json` only with `stats` and `quota`.
+
+## Offline benchmark
+
+Comparing a new reviewer -- another model, a quantization, a LoRA -- used to take a full run: GitHub reads, the partner reviewers and a final synthesis, all paid for, and noisy, because the partners reviewed differently every time. `bench` measures only the candidate, against frozen inputs, with no GitHub call:
+
+```bash
+review-pr bench-fixture ~/review-pr-bench/repository-123 \
+    --from ~/review-pr/owner-repository/123-<branch>/work/20261030-164847-CET \
+    --from ~/review-pr-experiments/owner-repository/123-<branch>/work/20261102-224856-CET=pi-candidate
+review-pr bench ~/review-pr-bench/repository-123 --agent pi-local --dry-run
+review-pr bench ~/review-pr-bench/repository-123 --agent pi-local --golden claude,codex,pi --repeat 3
+```
+
+**A fixture** is one pull-request state, built by `bench-fixture` from finished runs. The first `--from` run gives the state: the head and base commits and the PR metadata from its manifest, its GitHub snapshot, repository facts and changed-line map, and the confirmed findings of its final synthesis as the first draft of the gold list. Every `--from` run adds the primary and cross-review artifacts of its reviewers as the golden reviews; `<run directory>=<agent>,<agent>` takes only the named ones. A later run must have reviewed the same pull request, the same head and the same diff -- its changed-line map shows that even when its base commit differs -- and a golden reviewer may come from one run only. The runs need structured primary and cross-review findings (`reporting.finding_contract` `ndjson-v1`). The fixture is built aside and moved into place whole, an existing one is never overwritten, and one inside `reviews_directory` is refused, because `prune` compresses what lies there.
+
+```text
+<fixture>/
+├── fixture.json            # PR state, languages, golden reviewers, sources
+├── gold.json               # the findings the PR really has (draft until curated)
+├── github-context.md
+├── repo-facts.json
+├── repo-facts.md
+├── changed-lines.json
+├── golden/primary/<agent>.md, <agent>-findings.json, <agent>-usage.json
+├── golden/cross/<agent>.md, <agent>-findings.json, <agent>-usage.json
+├── sources/<run>-manifest.json
+└── runs/<timestamp>/       # bench output, by default
+```
+
+`gold.json` lists one finding per entry with an `id` (`G01`, ...), `severity`, `title`, `claim`, `category`, `anchor`, the `origin` final finding, and `found_by`: the golden primary records it came from, by their reviewers' own ids. It starts with `"curated": false`; edit it to the findings the pull request really has and set `curated` to `true`. A golden cross-review judged the primaries of its own run, which `fixture.json` names under `reviewed`; it is kept to compare with, never given to a candidate.
+
+**A bench** runs, for each `--agent` and each repetition, the candidate's own primary review and its cross-review of the golden primaries, with no partner and no final synthesis. The prompts are the ones a run would build, from the fixture instead of GitHub: the PR metadata, the GitHub snapshot, the repository facts and the changed-line map, in the fixture's review languages. The cross-review gets the golden primaries in fixture order, so their handles (`r01`, `r02`, ...) are the same for every candidate and every repetition with the same `--golden` selection; it never sees the candidate's own primary, so a failed primary does not stop it. `--golden <agent>,<agent>` narrows the golden primaries, which keeps the cross-review prompt within a local model's context. `--phase primary` or `--phase cross` runs one phase only, `--repeat <n>` (1 to 99) runs the same thing again to measure the spread, and `--output <directory>` replaces the default `<fixture>/runs/<timestamp>`. An existing output directory is never overwritten.
+
+The candidate must be an agent configured under `agents`, enabled or not, and must not be one of the fixture's golden reviewers: configure the model under another agent key. The agents review the repository's dedicated checkout, as in a run, so dependencies and local instructions around the diff are the ones a real review sees: `bench` takes the same lock, refuses tracked changes, and switches the checkout to the fixture head without fetching. When the head or the base is not in the checkout, it says which `git fetch` to run. Quota checks, retries, recovery of an invalid stream, timeouts and the status display work as in a run.
+
+`--dry-run` writes the prompts and the result files without starting an agent or touching the checkout; use it to see what a candidate will be given and how large it is.
+
+```text
+<output>/
+├── bench.json              # the summary: fixture, PR, golden set, phase, every repetition
+├── handles.json            # r01 -> {agent, source_id} of the golden primary record
+└── <agent>/rep-<n>/
+    ├── bench-result.json   # per phase: status, seconds, findings by severity or classification, model, tokens
+    ├── bench-primary-<agent>-prompt.txt
+    ├── bench-<agent>.md, bench-<agent>-raw.ndjson, bench-<agent>-findings.json, bench-<agent>-usage.json
+    ├── bench-cross-<agent>-prompt.txt
+    ├── bench-cross-<agent>.md, -raw.ndjson, -findings.json, -usage.json
+    └── diagnostics of failed attempts, named as in a run
+```
+
+To score a repetition, match its primary findings against `gold.json`, and resolve its cross-review's `source_refs` through `handles.json` to the golden primary records, whose `found_by` entries in `gold.json` say which gold finding each one is. `bench` exits with status 1 when a repetition did not complete, after writing everything else. Neither subcommand is a run: they are not recorded in the run history, take no pull-request target, and cannot be combined with another subcommand or with `--show-config`, `--run`, `--rerun-final`, `--force`, `--same-head` or `--reviewers`. `--from` is accepted only with `bench-fixture`; `--golden`, `--repeat` and `--dry-run` only with `bench`; `--agent`, `--phase` and `--output` with `bench` and `contract-test`.
 
 ## Add an agent without writing code
 

@@ -818,6 +818,23 @@ another tool. The command only reads; it needs a structured final synthesis
 (`reporting.finding_contract.final` set to `ndjson-v1`) and skips runs without one. The columns
 and the counting rules are described under "Reviewer statistics" in `docs/review-pr.md`.
 
+## Benchmark a reviewer offline
+
+`review-pr bench-fixture` freezes one pull-request state from finished runs: the head and base,
+the GitHub snapshot, the repository facts, the reviews of the models that took part (the golden
+reviews) and a draft list of the findings the PR really has. `review-pr bench` then runs only the
+candidate reviewer against it -- its primary review and its cross-review of the golden primaries --
+with no GitHub call, no partner reviewers and no final synthesis:
+
+```bash
+review-pr bench-fixture ~/review-pr-bench/repository-123 --from ~/review-pr/<repo>/<review>/work/<run>
+review-pr bench ~/review-pr-bench/repository-123 --agent pi-local --repeat 3
+```
+
+The results land in `<fixture>/runs/<timestamp>/`, one directory per repetition, ready to score
+against the gold list. The fixture format and the options are described under "Offline benchmark"
+in `docs/review-pr.md`.
+
 ## Free space in the reviews directory
 
 Every run keeps what its agents streamed and logged in its work directory, so a review that went

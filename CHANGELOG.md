@@ -4,6 +4,23 @@ All notable changes to `review-pr` are documented in this file. The project foll
 
 ## [Unreleased]
 
+### Added
+
+- `review-pr bench-fixture <directory> --from <run directory>...` freezes one pull-request state
+  from finished runs into a local fixture: the head and base, the PR metadata, the GitHub snapshot,
+  the repository facts and changed-line map of the first run, the primary and cross-review
+  artifacts of each run's reviewers as golden reviews (`<run>=<agent>,...` picks some), and the
+  confirmed findings of the first run's final synthesis as a draft gold list, each naming the
+  golden primary records it came from. Runs of another head or diff are refused, as is a fixture
+  inside the reviews directory.
+- `review-pr bench <fixture> --agent <name>...` measures a candidate reviewer offline: for each
+  repetition (`--repeat`), its primary review and its cross-review of the golden primaries
+  (`--golden` narrows them, `--phase` runs one), with prompts built from the fixture and no GitHub
+  call, partner reviewer or final synthesis. It reviews the dedicated checkout at the fixture head
+  under the run lock, and writes per-repetition findings, usage and a `bench-result.json`, a
+  `bench.json` summary and a `handles.json` that maps the cross-review handles back to the golden
+  records. `--dry-run` writes the prompts only.
+
 ## [1.32.1] - 2026-12-27
 
 ### Fixed
