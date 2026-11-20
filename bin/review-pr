@@ -15387,15 +15387,19 @@ EOF
 # GitHub call, no partner and no synthesis, so two candidates see exactly the
 # same inputs.
 
-# The single full-run manifest of a run directory, or the manifest named.
+# The single full-run manifest of a run directory, or the manifest named. A
+# final rerun keeps a manifest of its own beside the run's, told apart by its
+# run_type rather than by its name, which carries the branch.
 bench_source_manifest() {
-    local source=$1 manifest
+    local source=$1 manifest candidate
     local -a manifests=()
 
     if [[ -f "$source" && "$source" == *-manifest.json ]]; then
         manifest=$source
     elif [[ -d "$source" ]]; then
-        mapfile -t manifests < <(find -P "$source" -maxdepth 1 -type f -name '*-manifest.json' ! -name '*-final-rerun-*' | LC_ALL=C sort)
+        while IFS= read -r candidate; do
+            jq -e '.run_type == "full"' "$candidate" >/dev/null 2>&1 && manifests+=("$candidate")
+        done < <(find -P "$source" -maxdepth 1 -type f -name '*-manifest.json' | LC_ALL=C sort)
         (( ${#manifests[@]} == 1 )) \
             || die "Bench source ${source} must hold exactly one full-run manifest; found ${#manifests[@]}"
         manifest=${manifests[0]}
@@ -15407,6 +15411,9 @@ bench_source_manifest() {
            and .reporting.finding_contract.primary == "ndjson-v1"
            and .reporting.finding_contract.cross_review == "ndjson-v1"' "$manifest" >/dev/null 2>&1 \
         || die "Bench source ${manifest} is not a full run with structured primary and cross-review findings"
+    # A run still in progress may yet write the artifacts a fixture copies.
+    jq -e '.status.pipeline == "complete" or .status.pipeline == "failed"' "$manifest" >/dev/null 2>&1 \
+        || die "Bench source ${manifest} has not finished (pipeline $(jq -r '.status.pipeline // "unknown"' "$manifest")); build the fixture once it has"
     printf '%s\n' "$manifest"
 }
 
@@ -15418,18 +15425,61 @@ bench_copy_artifact() {
     install -m 600 -- "$source" "$target"
 }
 
+# The reviewers of a source run that finished their primary review, in reviewer
+# order, judged as the pipeline judges them: by the report and the canonical
+# findings on disk, not by the recorded status, which a resumed run leaves
+# "unknown" for a reviewer it preserved.
+bench_source_survivors() {
+    local manifest=$1 directory=$2 stem=$3 agent
+
+    while IFS= read -r agent; do
+        [[ "$agent" =~ ^[A-Za-z0-9._-]+$ ]] || continue
+        report_is_complete "${directory}/${stem}-${agent}.md" \
+            && report_is_complete "${directory}/${stem}-${agent}-findings.json" \
+            && printf '%s\n' "$agent"
+    done < <(jq -r '.reviewers[]' "$manifest")
+    return 0
+}
+
+# Maps the handles a source run gave its primary records (r01, r02, ...) back to
+# each reviewer's own ids, as {"<agent> <handle>": {agent, source_id}}. The
+# handles were numbered across the reviewers that finished their primary review,
+# in reviewer order; a run without handles used the ids themselves.
+bench_source_handles() {
+    local manifest=$1 directory=$2 stem=$3 output_file=$4 agent
+    local -a files=()
+
+    while IFS= read -r agent; do
+        files+=("${directory}/${stem}-${agent}-findings.json")
+    done < <(bench_source_survivors "$manifest" "$directory" "$stem")
+    if (( ${#files[@]} == 0 )); then
+        printf '{}\n' >"$output_file"
+        return 0
+    fi
+    jq -s --argjson enabled "$(jq '.reporting.source_handles == true' "$manifest")" '
+        [.[] | .agent as $agent | .findings[] | {agent: $agent, source_id}] | to_entries
+        | map(((.key + 1) | tostring) as $n
+              | {key: (.value.agent + " " + (if $enabled then "r" + (if ($n | length) < 2 then "0" + $n else $n end)
+                                             else .value.source_id end)),
+                 value: .value})
+        | from_entries' "${files[@]}" >"$output_file"
+}
+
 # Builds a fixture from finished runs. The first --from run gives the pull-request
 # state: its manifest metadata, GitHub snapshot, repository facts, changed-line
 # map, and the confirmed findings of its final synthesis as the first draft of the
 # gold list. Every --from run adds the primary and cross-review artifacts of its
 # reviewers as golden reviews; a later run must be of the same head and the same
-# diff, which its changed-line map shows even when its base commit differs.
+# merge base, so of the same diff, even when its base commit differs. Each run is
+# a source of its own (s1, s2, ...), and everything that names a record -- the
+# gold list, the golden cross-reviews, the kept handle maps -- says which source
+# it means, since two runs number and name their records independently.
 build_bench_fixture() {
     local target=$1
-    local source spec selection manifest directory stem timestamp agent index label model effort
-    local first_manifest='' first_directory='' first_stem='' final_findings handles_file final_target
-    local golden_json='[]' sources_json='[]' entry primary_entry cross_entry
-    local -a agents=()
+    local spec source selection manifest directory stem timestamp agent index label model effort source_id
+    local first_manifest='' first_directory='' first_stem='' first_merge_base='' merge_base final_findings final_target
+    local golden_json='[]' sources_json='[]' entry primary_entry cross_entry reviewed
+    local -a agents=() survivors=()
     declare -A golden_seen=()
 
     (( ${#BENCH_SOURCES[@]} > 0 )) || die 'bench-fixture needs at least one --from <run directory>'
@@ -15462,8 +15512,13 @@ build_bench_fixture() {
         directory=${manifest%/*}
         timestamp=$(jq -r '.timestamp' "$manifest")
         stem="$(jq -r '.review_id' "$manifest")-${timestamp}"
+        source_id="s$((index + 1))"
+        merge_base=$(jq -r '.pull_request.merge_base_sha // ""' \
+            "${directory}/$(jq -r '.artifacts.repository_facts.json // ""' "$manifest")" 2>/dev/null || true)
+        [[ "$merge_base" =~ ^[0-9a-f]{40}$ ]] \
+            || die "Bench source ${timestamp} records no merge base in its repository facts, so its diff cannot be told apart"
         if (( index == 0 )); then
-            first_manifest=$manifest first_directory=$directory first_stem=$stem
+            first_manifest=$manifest first_directory=$directory first_stem=$stem first_merge_base=$merge_base
             bench_copy_artifact "${directory}/$(jq -r '.artifacts.github_context' "$manifest")" "$target/github-context.md"
             bench_copy_artifact "${directory}/$(jq -r '.artifacts.repository_facts.json' "$manifest")" "$target/repo-facts.json"
             bench_copy_artifact "${directory}/$(jq -r '.artifacts.repository_facts.markdown' "$manifest")" "$target/repo-facts.md"
@@ -15473,21 +15528,23 @@ build_bench_fixture() {
                 '.github_repository == $first[0].github_repository and .pr_number == $first[0].pr_number
                  and .head_sha == $first[0].head_sha' "$manifest" >/dev/null \
                 || die "Bench source ${timestamp} reviewed another pull request or head than ${first_stem}"
-            [[ "$(jq -cS '.files' "$target/changed-lines.json")" \
-                == "$(jq -cS '.files' "${directory}/$(jq -r '.artifacts.changed_lines' "$manifest")")" ]] \
-                || die "Bench source ${timestamp} reviewed a different diff than ${first_stem}"
+            # The diff is BASE...HEAD, the head against its merge base: the same
+            # head and merge base are the same change, whatever the base commit.
+            [[ "$merge_base" == "$first_merge_base" ]] \
+                || die "Bench source ${timestamp} reviewed a different diff than ${first_stem} (merge base ${merge_base:0:12}, not ${first_merge_base:0:12})"
         fi
-        install -m 600 -- "$manifest" "$target/sources/${timestamp}-manifest.json"
+        install -m 600 -- "$manifest" "$target/sources/${source_id}-${timestamp}-manifest.json"
+        (umask 077; bench_source_handles "$manifest" "$directory" "$stem" "$target/sources/${source_id}-${timestamp}-handles.json")
 
+        mapfile -t survivors < <(bench_source_survivors "$manifest" "$directory" "$stem")
         if [[ -n "$selection" ]]; then
             IFS=, read -r -a agents <<<"$selection"
         else
-            mapfile -t agents < <(jq -r '.reviewers[] as $agent
-                | select((.agent_status.primary[$agent] // "complete") == "complete") | $agent' "$manifest")
+            agents=("${survivors[@]}")
         fi
         for agent in "${agents[@]}"; do
-            jq -e --arg agent "$agent" '.reviewers | index($agent)' "$manifest" >/dev/null \
-                || die "Bench source ${timestamp} has no reviewer ${agent}"
+            [[ " ${survivors[*]} " == *" ${agent} "* ]] \
+                || die "Bench source ${timestamp} has no finished primary review by ${agent}"
             [[ ! -v "golden_seen[$agent]" ]] \
                 || die "Golden reviewer ${agent} comes from two runs; pick one with --from <run directory>=<agent>,..."
             golden_seen[$agent]=1
@@ -15510,36 +15567,42 @@ build_bench_fixture() {
                 bench_copy_artifact "${directory}/${stem}-cross-${agent}-findings.json" "$target/golden/cross/${agent}-findings.json"
                 [[ ! -s "${directory}/${stem}-cross-${agent}-usage.json" ]] \
                     || install -m 600 -- "${directory}/${stem}-cross-${agent}-usage.json" "$target/golden/cross/${agent}-usage.json"
-                # A golden cross-review judged the primaries of its own run, which
-                # need not be the fixture's golden set; it is kept to compare with.
-                cross_entry=$(jq -c --arg agent "$agent" --slurpfile manifest "$manifest" '{
+                # A golden cross-review judged the primaries of its own run, by
+                # that run's handles, which need not be the fixture's golden set:
+                # it is kept to compare with, beside the source's handle map.
+                reviewed=$(printf '%s\n' "${survivors[@]}" | jq -R --arg agent "$agent" 'select(. != $agent)' | jq -sc .)
+                cross_entry=$(jq -c --argjson reviewed "$reviewed" --arg agent "$agent" \
+                    --arg handles "sources/${source_id}-${timestamp}-handles.json" '{
                     markdown: "golden/cross/\($agent).md", findings: "golden/cross/\($agent)-findings.json",
-                    reviewed: [$manifest[0].reviewers[] | select(. != $agent)],
+                    reviewed: $reviewed, handles: $handles,
                     classifications: (reduce .findings[] as $f ({}; .[$f.classification] += 1))}' \
                     "$target/golden/cross/${agent}-findings.json")
             fi
-            entry=$(jq -nc --arg agent "$agent" --arg label "$label" --arg model "$model" --arg effort "$effort" \
-                --arg run "$timestamp" --argjson primary "$primary_entry" --argjson cross "$cross_entry" '
+            entry=$(jq -nc --arg agent "$agent" --arg agent_label "$label" --arg model "$model" --arg effort "$effort" \
+                --arg run "$timestamp" --arg source "$source_id" --argjson primary "$primary_entry" --argjson cross "$cross_entry" '
                 def nullable: if . == "" then null else . end;
-                {agent: $agent, label: $label, model: ($model | nullable), effort: ($effort | nullable),
-                 run: $run, primary: $primary, cross_review: $cross}')
+                {agent: $agent, "label": $agent_label, model: ($model | nullable), effort: ($effort | nullable),
+                 source: $source, run: $run, primary: $primary, cross_review: $cross}')
             golden_json=$(jq -c --argjson entry "$entry" '. + [$entry]' <<<"$golden_json")
         done
-        sources_json=$(jq -c --slurpfile manifest "$manifest" --arg file "sources/${timestamp}-manifest.json" \
-            --arg agents "${agents[*]}" '. + [{run: $manifest[0].timestamp, manifest: $file,
+        sources_json=$(jq -c --slurpfile manifest "$manifest" --arg id "$source_id" \
+            --arg file "sources/${source_id}-${timestamp}-manifest.json" \
+            --arg handles "sources/${source_id}-${timestamp}-handles.json" --arg merge_base "$merge_base" \
+            --arg agents "${agents[*]}" '. + [{id: $id, run: $manifest[0].timestamp, manifest: $file, handles: $handles,
                 review_pr_version: $manifest[0].review_pr_version, base_sha: $manifest[0].base_sha,
-                golden: ($agents | split(" "))}]' <<<"$sources_json")
+                merge_base_sha: $merge_base, golden: ($agents | split(" ") | map(select(. != "")))}]' <<<"$sources_json")
     done
     (( $(jq 'length' <<<"$golden_json") >= 1 )) || die 'The fixture has no golden reviewer'
 
     jq -n --slurpfile manifest "$first_manifest" --arg version "$REVIEW_PR_VERSION" \
-        --arg created "$(review_pr_date '+%Y-%m-%dT%H:%M:%S%z')" \
+        --arg created "$(review_pr_date '+%Y-%m-%dT%H:%M:%S%z')" --arg merge_base "$first_merge_base" \
         --argjson golden "$golden_json" --argjson sources "$sources_json" '
         $manifest[0] as $m | {
             schema_version: 1, kind: "review-pr-bench-fixture", created_at: $created, review_pr_version: $version,
             repository_alias: $m.repository_alias, github_repository: $m.github_repository,
             pr_number: $m.pr_number, review_id: $m.review_id,
             base_ref: $m.base_ref, head_ref: $m.head_ref, base_sha: $m.base_sha, head_sha: $m.head_sha,
+            merge_base_sha: $merge_base,
             pull_request: $m.pull_request,
             review_languages: {primary: ($m.review_languages.primary // "EN"), cross_review: ($m.review_languages.cross_review // "EN")},
             reporting: {finding_contract: {primary: "ndjson-v1", cross_review: "ndjson-v1"},
@@ -15552,20 +15615,23 @@ build_bench_fixture() {
     chmod 600 "$target/fixture.json"
 
     # The gold list starts as the confirmed findings of the first run's final
-    # synthesis, each with the golden primary records it came from. It is a
-    # draft: the findings the PR really has are a person's call.
+    # synthesis, each with the primary records of that run it came from. A record
+    # names its source, and says whether the fixture holds it: a reviewer of the
+    # first run may be golden from another source, whose records are not these.
+    # It is a draft: the findings the PR really has are a person's call.
     final_findings="${first_directory}/$(jq -r '.artifacts.final_findings // ""' "$first_manifest")"
-    new_temp_file 'bench-fixture-handles'; handles_file=$NEW_TEMP_FILE
-    bench_source_handles "$first_manifest" "$first_directory" "$first_stem" "$handles_file"
-    if [[ -f "$final_findings" && -s "$final_findings" ]]; then
-        jq --slurpfile handles "$handles_file" --arg run "$(jq -r '.timestamp' "$first_manifest")" '
-            def resolve: . as $ref | ($handles[0][$ref.agent + " " + $ref.source_id] // $ref);
+    if [[ -f "$final_findings" && -s "$final_findings" && ! -L "$final_findings" ]]; then
+        jq --slurpfile handles "$target/sources/s1-$(jq -r '.timestamp' "$first_manifest")-handles.json" \
+            --argjson golden "$(jq -c '[.golden[] | {(.agent): .source}] | add // {}' "$target/fixture.json")" \
+            --arg run "$(jq -r '.timestamp' "$first_manifest")" '
+            def resolve: . as $ref | ($handles[0][$ref.agent + " " + $ref.source_id] // {agent: $ref.agent, source_id: $ref.source_id})
+                | {source: "s1", agent, source_id, in_fixture: ($golden[.agent] == "s1")};
             {schema_version: 1, kind: "review-pr-bench-gold", curated: false,
-             note: "Seeded from the confirmed findings of the final synthesis of run \($run). Review it: add what the PR really has, drop what it does not, and set curated to true.",
+             note: "Seeded from the confirmed findings of the final synthesis of run \($run) (source s1). Review it: add what the PR really has, drop what it does not, and set curated to true.",
              findings: [.findings | map(select(.classification == "CONFIRMED")) | to_entries[] | .key as $index | .value |
                 {id: ("G" + (($index + 1) | tostring | if length < 2 then "0" + . else . end)),
                  severity, title, claim, category, anchor,
-                 origin: {run: $run, source_id},
+                 origin: {source: "s1", run: $run, source_id},
                  found_by: [(.primary_refs // [])[] | resolve]}]}' "$final_findings" >"$target/gold.json"
     else
         jq -n '{schema_version: 1, kind: "review-pr-bench-gold", curated: false,
@@ -15573,34 +15639,18 @@ build_bench_fixture() {
                 findings: []}' >"$target/gold.json"
     fi
     chmod 600 "$target/gold.json"
-    rm -f -- "$handles_file"
-    [[ ! -e "$final_target" ]] || die "Refusing to overwrite an existing fixture: ${final_target}"
+    [[ ! -e "$final_target" && ! -L "$final_target" ]] || die "Refusing to overwrite an existing fixture: ${final_target}"
     mv -- "$target" "$final_target"
+    # Another build that took the same path between the check and the move would
+    # have had this one moved inside it rather than refused.
+    if [[ -e "${final_target}/${target##*/}" ]]; then
+        BENCH_FIXTURE_STAGING="${final_target}/${target##*/}"
+        die "Another fixture was published at ${final_target} meanwhile; this one was discarded"
+    fi
     BENCH_FIXTURE_STAGING=""
     printf 'Fixture: %s\n' "$final_target"
     printf 'Golden reviewers: %s\n' "$(jq -r '[.golden[].agent] | join(", ")' "$final_target/fixture.json")"
     printf 'Gold findings (draft): %s\n' "$(jq -r '.findings | length' "$final_target/gold.json")"
-}
-
-# Maps the handles a run gave its primary records (r01, r02, ...) back to each
-# reviewer's own ids, as {"<agent> <handle>": {agent, source_id}}. The handles were
-# numbered across the reviewers that finished their primary review, in reviewer
-# order; a run without handles used the ids themselves.
-bench_source_handles() {
-    local manifest=$1 directory=$2 stem=$3 output_file=$4 agent
-    local -a files=()
-
-    while IFS= read -r agent; do
-        [[ -s "${directory}/${stem}-${agent}-findings.json" ]] && files+=("${directory}/${stem}-${agent}-findings.json")
-    done < <(jq -r '.reviewers[] as $agent | select((.agent_status.primary[$agent] // "complete") == "complete") | $agent' "$manifest")
-    if (( ${#files[@]} == 0 )) || ! jq -e '.reporting.source_handles == true' "$manifest" >/dev/null; then
-        printf '{}\n' >"$output_file"
-        return 0
-    fi
-    jq -s '[.[] | .agent as $agent | .findings[] | {agent: $agent, source_id}] | to_entries
-        | map(((.key + 1) | tostring) as $n
-              | {key: (.value.agent + " r" + (if ($n | length) < 2 then "0" + $n else $n end)), value: .value})
-        | from_entries' "${files[@]}" >"$output_file"
 }
 
 # Loads a fixture into the globals a review phase reads, the way a resumed run
@@ -15623,9 +15673,15 @@ load_bench_fixture() {
         activate_repository "$(jq -r '.repository_alias' "$manifest")"
     elif agent=$(repository_alias_for_github "$(jq -r '.github_repository' "$manifest")"); then
         activate_repository "$agent"
+    elif (( ${#REPOSITORY_ALIASES[@]} == 1 )) && [[ -z "${REPOSITORY_GITHUB[${REPOSITORY_ALIASES[0]}]:-}" ]]; then
+        activate_repository "${REPOSITORY_ALIASES[0]}"
     else
         die "No configured repository matches the fixture's $(jq -r '.github_repository' "$manifest")"
     fi
+    # A configuration with one review_repository and no repositories map names no
+    # GitHub repository; a run reads it from the checkout through gh, which bench
+    # does not call, so the fixture's own is taken.
+    [[ -n "$GITHUB_REPOSITORY" ]] || GITHUB_REPOSITORY=$(jq -r '.github_repository' "$manifest")
     [[ "$(normalize_repository_reference "$GITHUB_REPOSITORY")" \
         == "$(normalize_repository_reference "$(jq -r '.github_repository' "$manifest")")" ]] \
         || die "Repository ${SELECTED_REPOSITORY_ALIAS} is ${GITHUB_REPOSITORY}, the fixture is of $(jq -r '.github_repository' "$manifest")"
@@ -15689,15 +15745,28 @@ load_bench_fixture() {
 
 # The figures one bench phase produced, for bench-result.json.
 bench_phase_result() {
-    local phase=$1 status=$2 seconds=$3 findings=$4 usage_file=$5 prompt=$6
+    local phase=$1 status=$2 seconds=$3 findings=$4 usage_file=$5 prompt=$6 diagnostics=${7:-[]}
 
+    # A file that is missing or does not parse -- a runner may leave a truncated
+    # usage summary after a valid review -- reads as absent, never as a reason to
+    # stop the bench.
     jq -n --arg phase "$phase" --arg status "$status" --argjson seconds "${seconds:-null}" \
-        --arg findings "$findings" --arg usage "$usage_file" --arg prompt "$prompt" \
-        --slurpfile findings_json <( [[ -s "$findings" ]] && cat -- "$findings" || printf 'null\n' ) \
-        --slurpfile usage_json <( [[ -s "$usage_file" ]] && cat -- "$usage_file" || printf 'null\n' ) '
+        --arg findings "$findings" --arg usage "$usage_file" --arg prompt "$prompt" --argjson diagnostics "$diagnostics" \
+        --slurpfile findings_json <( [[ -s "$findings" ]] && jq -c . -- "$findings" 2>/dev/null || printf 'null\n' ) \
+        --slurpfile usage_json <( [[ -s "$usage_file" ]] && jq -c . -- "$usage_file" 2>/dev/null || printf 'null\n' ) '
         def base: if . == "" then null else split("/") | last end;
         ($findings_json[0]) as $f | ($usage_json[0]) as $u |
-        {phase: $phase, status: $status, seconds: $seconds,
+        # A cross-review must answer every supplied record; a salvaged one may
+        # have answered only some, which makes the phase partial, not complete.
+        (if $f and $phase == "cross-review" then
+            {expected: ($f.input_refs // [] | map({agent, source_id}) | unique | length),
+             answered: ([$f.findings[].source_refs[] | {agent, source_id}] | unique
+                        | map(select(. as $r | ($f.input_refs // []) | any(.agent == $r.agent and .source_id == $r.source_id)))
+                        | length)}
+         else null end) as $coverage |
+        {phase: $phase,
+         status: (if $status == "complete" and $coverage and $coverage.answered < $coverage.expected then "partial" else $status end),
+         seconds: $seconds, coverage: $coverage, diagnostics: $diagnostics,
          prompt: ($prompt | base), findings: (if $f then ($findings | base) else null end),
          usage: (if $u then ($usage | base) else null end),
          finding_count: (if $f then ($f.findings | length) else null end),
@@ -15727,7 +15796,10 @@ bench_run_phase() {
     ERROR_LOGS[$agent]="${WORK_DIR}/${REPORT_STEM}-${key}-${agent}-error.log"
     started=$EPOCHSECONDS
     run_review_phase "$phase" "$agent" || status=failed
-    BENCH_PHASE_RESULT=$(bench_phase_result "$phase" "$status" "$(( EPOCHSECONDS - started ))" "$findings" "$usage_file" "$prompt")
+    # What the phase left beside its artifacts: failed attempts, repairs and a
+    # salvage, by file name, so a result that needed them says so.
+    BENCH_PHASE_RESULT=$(bench_phase_result "$phase" "$status" "$(( EPOCHSECONDS - started ))" "$findings" "$usage_file" "$prompt" \
+        "$(find -P "$WORK_DIR" -maxdepth 1 -type f -name "${REPORT_STEM}-${key}-${agent}-error*" -exec basename {} \; | LC_ALL=C sort | jq -R . | jq -sc .)")
 }
 
 # One repetition: the candidate's primary review, then its cross-review of the
@@ -15778,17 +15850,17 @@ run_bench_repetition() {
             cross_result=$BENCH_PHASE_RESULT
         fi
     fi
-    jq -n --arg agent "$agent" --arg label "${AGENT_LABELS[$agent]:-$agent}" \
+    jq -n --arg agent "$agent" --arg agent_label "${AGENT_LABELS[$agent]:-$agent}" \
         --arg model "${AGENT_MODELS[$agent]:-}" --arg effort "${AGENT_EFFORTS[$agent]:-}" \
         --argjson repetition "$repetition" --argjson primary "$primary_result" --argjson cross "$cross_result" '
         def nullable: if . == "" then null else . end;
-        {schema_version: 1, agent: $agent, label: $label, model: ($model | nullable), effort: ($effort | nullable),
+        {schema_version: 1, agent: $agent, "label": $agent_label, model: ($model | nullable), effort: ($effort | nullable),
          repetition: $repetition, primary: $primary, cross_review: $cross}' >"${WORK_DIR}/bench-result.json"
     chmod 600 "${WORK_DIR}/bench-result.json"
 }
 
 run_bench() {
-    local fixture=$1 agent repetition root timestamp failures=0 golden
+    local fixture=$1 agent repetition root timestamp failures=0 golden handles_file
     local -a results=()
 
     load_bench_fixture "$fixture"
@@ -15816,23 +15888,15 @@ run_bench() {
     git -C "$REVIEW_REPO" cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null \
         || die "Base ${BASE_SHA} is not in ${REVIEW_REPO}; fetch it once (git -C ${REVIEW_REPO} fetch origin ${BASE_SHA}) and run bench again"
 
+    # The output is checked and the checkout taken before the output directory is
+    # made, so a refusal leaves nothing that would block the same command later.
     timestamp=$(review_pr_date '+%Y%m%d-%H%M%S-%Z')
     root=${CONTRACT_TEST_OUTPUT:-"${BENCH_FIXTURE_DIR}/runs/${timestamp}"}
     [[ "$root" == /* ]] || root="${REVIEW_PR_START_DIR}/${root}"
-    [[ ! -e "$root" ]] || die "Refusing to overwrite bench output: ${root}"
+    [[ ! -e "$root" && ! -L "$root" ]] || die "Refusing to overwrite bench output: ${root}"
     mkdir -p -- "${root%/*}"
-    mkdir -m 700 -- "$root"
-    root=$(canonical_existing_path "$root")
+    root="$(canonical_existing_path "${root%/*}")/${root##*/}"
     [[ "$root" != "$REVIEW_REPO" && "$root" != "${REVIEW_REPO}/"* ]] || die "Bench output must be outside the review repository: ${root}"
-
-    WORK_DIR=$root REPORT_STEM=bench REPORT_DIR=$root
-    setup_scratch_dir
-    # The handle each golden primary record carries in every cross-review prompt,
-    # so a scorer can turn r07 back into codex's own id.
-    PRIMARY_AGENTS=("${BENCH_GOLDEN_AGENTS[@]}")
-    (umask 077; phase_handle_map primary "${root}/handles.json")
-    jq 'to_entries | map({key: .value, value: (.key | split(" ") | {agent: .[0], source_id: (.[1:] | join(" "))})}) | from_entries' \
-        "${root}/handles.json" >"${root}/handles.json.tmp" && mv -- "${root}/handles.json.tmp" "${root}/handles.json"
 
     if [[ "$BENCH_DRY_RUN" != true ]]; then
         # The agents review the dedicated checkout itself, as a run does, so the
@@ -15846,6 +15910,21 @@ run_bench() {
         git switch --quiet --detach "$HEAD_SHA"
         [[ "$(git rev-parse HEAD)" == "$HEAD_SHA" ]] || die "Detached HEAD does not match the fixture head"
     fi
+    mkdir -m 700 -- "$root" || die "Cannot create bench output: ${root}"
+
+    WORK_DIR=$root REPORT_STEM=bench REPORT_DIR=$root
+    setup_scratch_dir
+    # The handle each golden primary record carries in every cross-review prompt,
+    # keyed as a cross-review cites it -- "<agent> <handle>" -- so a scorer can
+    # turn codex's r07 back into codex's own id even where handles are the ids
+    # themselves and two reviewers share one. The source says which run's record.
+    PRIMARY_AGENTS=("${BENCH_GOLDEN_AGENTS[@]}")
+    new_temp_file 'bench-handles'; handles_file=$NEW_TEMP_FILE
+    phase_handle_map primary "$handles_file"
+    (umask 077; jq --argjson sources "$(jq -c '[.golden[] | {(.agent): .source}] | add // {}' "${BENCH_FIXTURE_DIR}/fixture.json")" '
+        to_entries | map((.key | split(" ")) as $key | {key: ($key[0] + " " + .value),
+            value: {agent: $key[0], source_id: ($key[1:] | join(" ")), source: ($sources[$key[0]] // null)}}) | from_entries' \
+        "$handles_file" >"${root}/handles.json")
     log "review-pr version ${REVIEW_PR_VERSION}"
     log "Bench of ${GITHUB_REPOSITORY} PR #${PR_NUMBER} at ${HEAD_SHA:0:12} on ${BASE_SHA:0:12} against golden reviewers: ${BENCH_GOLDEN_AGENTS[*]}"
 
@@ -15885,7 +15964,7 @@ run_bench() {
          results: [.[] | . + {directory: "\(.agent)/rep-\(.repetition)"}]}' "${results[@]}" >"${root}/bench.json"
     chmod 600 "${root}/bench.json" "${root}/handles.json"
     printf '%s\n' "${root}/bench.json"
-    (( failures == 0 )) || die "${failures} bench repetition(s) did not complete; see ${root}"
+    (( failures == 0 )) || die "${failures} bench repetition(s) failed or left golden records unanswered; see ${root}"
 }
 
 declare -a positional_arguments=()

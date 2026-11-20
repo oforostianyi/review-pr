@@ -149,6 +149,62 @@ assert_eq 1 "$status" 'a second run of another head is refused'
 assert_eq alpha "$(jq -r '[.golden[].agent] | join(",")' "$suite_root/fixtures/alpha-only/fixture.json")" \
     '<run>=<agent> takes only the named reviewers'
 
+# A second run of the same head and merge base, made to differ from the first:
+# its own timestamp collides with the first's, its alpha was preserved by a resume
+# (status unknown), and its manifest file name carries "-final-rerun-" as a branch
+# could. The first run's final synthesis credits beta too, but beta is golden from
+# this second run, whose records are not the first run's.
+second_run="$suite_root/second-run"
+cp -R -p -- "$run_dir" "$second_run"
+second_manifest=$(find "$second_run" -name '*-manifest.json')
+jq '.base_sha = "3333333333333333333333333333333333333333" | .agent_status.primary.alpha = "unknown"' \
+    "$second_manifest" >"$second_manifest.tmp"
+rm -f -- "$second_manifest"
+mv -- "$second_manifest.tmp" "${second_run}/123-feature-final-rerun-lock-$(jq -r '.timestamp' "$manifest")-manifest.json"
+mixed="$suite_root/fixtures/mixed"
+"$repo_root/bin/review-pr" --config "$config" bench-fixture "$mixed" --from "$run_dir=alpha" --from "$second_run=beta" \
+    >/dev/null 2>"$suite_root/err" || { cat "$suite_root/err" >&2; fail 'a fixture from two runs of the same diff builds'; }
+assert_eq 'alpha:s1,beta:s2' "$(jq -r '[.golden[] | .agent + ":" + .source] | join(",")' "$mixed/fixture.json")" \
+    'each golden reviewer names its source run; a manifest whose name holds -final-rerun- is still found by its run_type'
+assert_eq 2 "$(find "$mixed/sources" -name '*-manifest.json' | wc -l | tr -d ' ')" \
+    'two sources with the same timestamp keep a manifest each'
+assert_eq 'false' "$(jq -r '[.findings[].found_by[] | select(.agent == "beta")] | first | .in_fixture' "$mixed/gold.json")" \
+    'a gold reference to a reviewer that is golden from another run says the fixture does not hold that record'
+assert_eq 'true' "$(jq -r '[.findings[].found_by[] | select(.agent == "alpha")] | first | .in_fixture' "$mixed/gold.json")" \
+    'and one to a golden record of its own run says it does'
+assert_eq 's1' "$(jq -r '.findings[0].found_by[0].source' "$mixed/gold.json")" 'every gold reference names its source'
+assert_eq 'alpha:F-001' "$(jq -r '."alpha r01".source_id' "$mixed/$(jq -r '.golden[] | select(.agent == "beta") | .cross_review.handles' "$mixed/fixture.json")")" \
+    "a golden cross-review keeps the handle map of the run it judged"
+assert_eq 'alpha' "$(jq -r '.golden[] | select(.agent == "beta") | .cross_review.reviewed | join(",")' "$mixed/fixture.json")" \
+    'and names the primaries it really judged'
+"$repo_root/bin/review-pr" --config "$config" bench-fixture "$suite_root/fixtures/resumed" --from "$second_run" >/dev/null 2>&1
+assert_eq 'alpha,beta' "$(jq -r '[.golden[].agent] | join(",")' "$suite_root/fixtures/resumed/fixture.json")" \
+    'a reviewer a resume left with status unknown is golden by the artifacts it has, as the pipeline judges it'
+
+other_diff="$suite_root/other-diff"
+cp -R -p -- "$run_dir" "$other_diff"
+facts=$(find "$other_diff" -name '*-repo-facts.json')
+jq '.pull_request.merge_base_sha = "4444444444444444444444444444444444444444"' "$facts" >"$facts.tmp" && mv -- "$facts.tmp" "$facts"
+set +e
+"$repo_root/bin/review-pr" --config "$config" bench-fixture "$suite_root/fixtures/other-diff" --from "$run_dir=alpha" --from "$other_diff=beta" \
+    >/dev/null 2>"$suite_root/err"
+status=$?
+set -e
+assert_eq 1 "$status" 'a run of the same head on another merge base is refused, however alike its changed lines look'
+assert_file_contains "$suite_root/err" 'different diff' 'because it reviewed a different diff'
+
+unfinished="$suite_root/unfinished"
+cp -R -p -- "$run_dir" "$unfinished"
+unfinished_manifest=$(find "$unfinished" -name '*-manifest.json')
+jq '.status.pipeline = "in_progress"' "$unfinished_manifest" >"$unfinished_manifest.tmp" && mv -- "$unfinished_manifest.tmp" "$unfinished_manifest"
+set +e
+"$repo_root/bin/review-pr" --config "$config" bench-fixture "$suite_root/fixtures/unfinished" --from "$unfinished" \
+    >/dev/null 2>"$suite_root/err"
+status=$?
+set -e
+assert_eq 1 "$status" 'a run still in progress is refused'
+assert_file_contains "$suite_root/err" 'has not finished' 'and the message says so'
+
 # --- bench -------------------------------------------------------------------
 git -C "$checkout" switch --quiet main
 output="$suite_root/bench-1"
@@ -169,7 +225,13 @@ assert_eq 'mock-gamma' "$(jq -r '.primary.model' "$rep/bench-result.json")" 'and
 assert_eq 'alpha r01|beta r02' \
     "$(jq -r '[.input_refs[] | .agent + " " + .source_id] | join("|")' "$rep/bench-cross-gamma-findings.json")" \
     'the cross-review judged every golden primary record, by its handle'
-assert_eq 'alpha:F-001' "$(jq -r '.r01.source_id' "$output/handles.json")" 'handles.json turns a handle back into its record'
+assert_eq 'alpha:F-001' "$(jq -r '."alpha r01".source_id' "$output/handles.json")" \
+    'handles.json turns a cited "<agent> <handle>" back into its record'
+assert_eq 's1' "$(jq -r '."alpha r01".source' "$output/handles.json")" 'and says which source run it is from'
+assert_eq 600 "$(stat -c '%a' "$output/handles.json" 2>/dev/null || stat -f '%Lp' "$output/handles.json")" 'handles.json is private'
+assert_eq '' "$(find "$output" -name '*.tmp*')" 'and no temporary file is left beside it'
+assert_eq '2/2' "$(jq -r '.cross_review.coverage | "\(.answered)/\(.expected)"' "$rep/bench-result.json")" \
+    'the result says how many golden records the cross-review answered'
 assert_eq 'alpha,beta' "$(jq -r '.golden | join(",")' "$output/bench.json")" 'the summary names the golden reviewers'
 assert_eq 'gamma/rep-1' "$(jq -r '.results[0].directory' "$output/bench.json")" 'and where each repetition is'
 assert_true 'the cross-review prompt carries the golden primaries' \
@@ -201,6 +263,63 @@ assert_eq 'failed,complete' "$(jq -r '[.primary.status, .cross_review.status] | 
 assert_file_exists "$suite_root/bench-failed/bench.json" 'and the summary is written all the same'
 assert_true 'with the failed attempt kept for diagnosis' \
     test -n "$(compgen -G "$suite_root/bench-failed/gamma/rep-1/bench-primary-gamma-error*.log")"
+
+# A runner that answers well but leaves a truncated usage summary is measured all
+# the same: the summary reads as absent.
+{
+    printf '#!/usr/bin/env bash\n'
+    printf '"%s/mock-agent-runner.sh"\n' "$test_dir"
+    printf 'status=$?\n'
+    printf '[[ -z "${REVIEW_PR_USAGE_JSON:-}" ]] || printf %s >"$REVIEW_PR_USAGE_JSON"\n' "'{\"model\": \"mock-epsilon\", \"reported'"
+    printf 'exit "$status"\n'
+} >"$suite_root/truncating-runner.sh"
+chmod +x "$suite_root/truncating-runner.sh"
+jq --arg runner "$suite_root/truncating-runner.sh" \
+    '.agents.epsilon = {label: "Epsilon", enabled: false, model: "mock-epsilon", runner: $runner}' "$config" >"$config.tmp"
+mv -- "$config.tmp" "$config"
+PATH="$offline_bin:$PATH" "$repo_root/bin/review-pr" --config "$config" bench "$fixture" --agent epsilon \
+    --output "$suite_root/bench-usage" >/dev/null 2>"$suite_root/bench-usage.err" \
+    || { cat "$suite_root/bench-usage.err" >&2; fail 'a malformed usage summary does not stop the bench'; }
+assert_eq 'complete,complete,null' \
+    "$(jq -r '[.primary.status, .cross_review.status, (.primary.tokens | tojson)] | join(",")' "$suite_root/bench-usage/epsilon/rep-1/bench-result.json")" \
+    'a malformed usage summary does not stop the bench; its figures read as absent'
+
+# A cross-review that answered only some golden records is partial, not complete.
+jq -n '{input_refs: [{agent: "alpha", source_id: "r01"}, {agent: "beta", source_id: "r02"}],
+        findings: [{source_refs: [{agent: "alpha", source_id: "r01"}], classification: "CONFIRMED", severity: "P1"}]}' \
+    >"$suite_root/partial-findings.json"
+# shellcheck disable=SC2016 # The inner script expands its own positional arguments.
+partial=$(bash -c 'findings=$2; export REVIEW_PR_LIBRARY_MODE=true; source "$1" --; bench_phase_result cross-review complete 5 "$findings" "" "" "[\"bench-cross-x-error-salvage.ndjson\"]"' \
+    _ "$repo_root/bin/review-pr" "$suite_root/partial-findings.json")
+assert_eq 'partial 1/2' "$(jq -r '"\(.status) \(.coverage.answered)/\(.coverage.expected)"' <<<"$partial")" \
+    'a cross-review that left golden records unanswered is partial, with its coverage'
+assert_eq 'bench-cross-x-error-salvage.ndjson' "$(jq -r '.diagnostics[0]' <<<"$partial")" \
+    'and the result names the recovery files the phase left'
+
+# A configuration with a single review_repository names no GitHub repository.
+legacy_config="$suite_root/legacy-config.json"
+jq --arg checkout "$checkout" 'del(.repositories, .default_repository) | .review_repository = $checkout' "$config" >"$legacy_config"
+PATH="$offline_bin:$PATH" "$repo_root/bin/review-pr" --config "$legacy_config" bench "$fixture" --agent gamma --dry-run \
+    --output "$suite_root/bench-legacy" >/dev/null 2>"$suite_root/bench-legacy.err" \
+    || { cat "$suite_root/bench-legacy.err" >&2; fail 'a single-repository configuration runs the fixture'; }
+assert_eq 'example/repository' "$(jq -r '.github_repository' "$suite_root/bench-legacy/bench.json")" \
+    'a single-repository configuration runs the fixture, taking its GitHub repository from it'
+
+# A checkout another review holds is refused before anything is written, so the
+# same command works once the review is over.
+mkdir -- "$checkout/.git/review-pr.lock"
+printf '%s\n' "$$" >"$checkout/.git/review-pr.lock/pid"
+set +e
+PATH="$offline_bin:$PATH" "$repo_root/bin/review-pr" --config "$config" bench "$fixture" --agent gamma --phase cross \
+    --output "$suite_root/bench-locked" >/dev/null 2>"$suite_root/err"
+status=$?
+set -e
+assert_eq 1 "$status" 'a checkout another review holds is refused'
+assert_file_not_exists "$suite_root/bench-locked" 'and the refusal leaves no output directory behind'
+rm -rf -- "$checkout/.git/review-pr.lock"
+PATH="$offline_bin:$PATH" "$repo_root/bin/review-pr" --config "$config" bench "$fixture" --agent gamma --phase cross \
+    --output "$suite_root/bench-locked" >/dev/null 2>&1
+assert_file_exists "$suite_root/bench-locked/bench.json" 'so the same command runs once the checkout is free'
 
 # A dry run writes the prompts and leaves the checkout alone.
 git -C "$checkout" switch --quiet main

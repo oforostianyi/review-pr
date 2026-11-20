@@ -11,15 +11,17 @@ All notable changes to `review-pr` are documented in this file. The project foll
   the repository facts and changed-line map of the first run, the primary and cross-review
   artifacts of each run's reviewers as golden reviews (`<run>=<agent>,...` picks some), and the
   confirmed findings of the first run's final synthesis as a draft gold list, each naming the
-  golden primary records it came from. Runs of another head or diff are refused, as is a fixture
-  inside the reviews directory.
+  golden primary records it came from by source, reviewer and own id. Each run is a numbered
+  source with its handle map kept. Runs of another head or merge base, runs still in progress and a
+  fixture inside the reviews directory are refused.
 - `review-pr bench <fixture> --agent <name>...` measures a candidate reviewer offline: for each
   repetition (`--repeat`), its primary review and its cross-review of the golden primaries
   (`--golden` narrows them, `--phase` runs one), with prompts built from the fixture and no GitHub
   call, partner reviewer or final synthesis. It reviews the dedicated checkout at the fixture head
-  under the run lock, and writes per-repetition findings, usage and a `bench-result.json`, a
-  `bench.json` summary and a `handles.json` that maps the cross-review handles back to the golden
-  records. `--dry-run` writes the prompts only.
+  under the run lock, and writes per-repetition findings, usage and a `bench-result.json` (status,
+  coverage of the golden records, recovery diagnostics, tokens), a `bench.json` summary and a
+  `handles.json` that maps each cited `<agent> <handle>` back to its golden record. A cross-review
+  that left golden records unanswered is `partial`. `--dry-run` writes the prompts only.
 
 ## [1.32.1] - 2026-12-27
 
