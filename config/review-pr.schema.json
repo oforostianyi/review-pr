@@ -211,6 +211,34 @@
               ]
             }
           }
+        },
+        "copilot": {
+          "type": "object",
+          "additionalProperties": false,
+          "minProperties": 1,
+          "properties": {
+            "minimum_remaining_percent": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 100,
+              "description": "The minimum share of the monthly premium requests left."
+            },
+            "minimum_remaining": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "The minimum count of premium requests left."
+            }
+          },
+          "description": "Off unless set. Copilot bills premium requests past the entitlement instead of stopping, so review-pr stops at this minimum. It reads the seat of the account gh is logged in with, through `gh api copilot_internal/user`. A Pi agent on a github-copilot/ model counts. A run whose synthesizer or fallback is such an agent is refused when the premium requests are short; before each phase a Copilot reviewer short of quota is set aside under the reviewer quorum, and a Copilot synthesizer short of quota fails its phase. Unlike Codex and Claude, a quota that cannot be read counts as short.",
+          "examples": [
+            {
+              "minimum_remaining_percent": 20
+            },
+            {
+              "minimum_remaining_percent": 20,
+              "minimum_remaining": 50
+            }
+          ]
         }
       }
     },

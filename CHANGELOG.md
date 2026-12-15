@@ -4,6 +4,15 @@ All notable changes to `review-pr` are documented in this file. The project foll
 
 ## [Unreleased]
 
+### Added
+
+- `quota.copilot` stops Pi agents on `github-copilot/` models before a seat's monthly premium
+  requests run out, since Copilot bills overage instead of stopping. It takes a share
+  (`minimum_remaining_percent`), a count (`minimum_remaining`) or both, read through
+  `gh api copilot_internal/user` with gh's own login. A Copilot synthesizer short of quota refuses
+  the run, and a Copilot reviewer is set aside for the phase. A quota that cannot be read counts
+  as short. `review-pr quota copilot [--json]` shows what is left and when it resets.
+
 ## [1.31.1] - 2026-11-26
 
 ### Fixed

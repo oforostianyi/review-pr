@@ -328,7 +328,7 @@ quota_cli >/dev/null 2>&1 || :
 quota_cli codex >/dev/null 2>&1 || :
 assert_eq 0 "$(calls)" 'review-pr quota and quota codex never ask Claude Code'
 assert_false 'a provider review-pr cannot read is refused' quota_cli gemini
-assert_true 'with a message naming the two it can' grep -q 'codex or claude' <<<"$(quota_cli gemini 2>&1 || :)"
+assert_true 'with a message naming the providers it can read' grep -q 'codex, claude or copilot' <<<"$(quota_cli gemini 2>&1 || :)"
 
 no_claude="$suite_root/no-claude.json"
 jq '.agents = {"x": {type: "codex", enabled: true}, "y": {type: "codex", enabled: true}} | .reviewers = ["x", "y"] | .synthesizer = "x"' "$config" >"$no_claude"

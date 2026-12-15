@@ -567,7 +567,27 @@ assert_file_contains <(config_error "$claude_extra") 'quota.claude may hold only
     'and so is one with another key'
 quota_other="$test_root/quota-other-provider.json"
 jq '.quota = {gemini: {minimum_remaining_percent: 5}}' "$config_file" >"$quota_other"
-assert_file_contains <(config_error "$quota_other") 'quota may hold only codex and claude' \
+assert_file_contains <(config_error "$quota_other") 'quota may hold only codex, claude and copilot' \
     'a provider review-pr cannot read is refused'
+
+# quota.copilot holds a share of the premium requests, a count of them, or
+# both; it is off until it is configured.
+copilot_quota_config() {
+    local name=$1 value=$2
+    jq --argjson copilot "$value" '.quota = {copilot: $copilot}' \
+        "$config_file" >"$test_root/copilot-quota-${name}.json"
+    printf '%s\n' "$test_root/copilot-quota-${name}.json"
+}
+assert_file_contains <("$repo_root/bin/review-pr" --config "$config_file" --show-config) \
+    'Copilot quota minimum: off' 'without quota.copilot nothing is checked'
+assert_file_contains <("$repo_root/bin/review-pr" --config "$(copilot_quota_config share '{"minimum_remaining_percent": 20}')" --show-config) \
+    'Copilot quota minimum: 20% of premium requests' 'a share of the premium requests can be the minimum'
+assert_file_contains <("$repo_root/bin/review-pr" --config "$(copilot_quota_config both '{"minimum_remaining_percent": 20, "minimum_remaining": 50}')" --show-config) \
+    'Copilot quota minimum: 20% of premium requests and 50 premium requests' 'and a count of them besides'
+for invalid in '{}' '{"minimum_remaining_percent": 101}' '{"minimum_remaining_percent": "20"}' '{"minimum_remaining": -1}' \
+    '{"minimum_remaining": 2.5}' '{"minimum_remaining_percent": 20, "model": "x"}' '20'; do
+    assert_file_contains <(config_error "$(copilot_quota_config invalid "$invalid")") 'quota.copilot' \
+        "a Copilot minimum of ${invalid} is refused, naming the key"
+done
 
 printf '%s assertions passed.\n' "$TEST_ASSERTIONS"

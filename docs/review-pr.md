@@ -314,6 +314,29 @@ An agent counts as Claude when its `type`, or its key when it has no `type`, is 
 
 `review-pr quota claude` prints the readings for the models a run of the configuration would use, one block per model, and `--json` prints them as one array. It exits 0 when every model was read, 1 when one was unavailable, and 2 when one answered in a shape review-pr does not know. `review-pr quota` without a provider, and `review-pr quota codex`, never probe Claude.
 
+## Copilot quota
+
+The Copilot check is off until `quota.copilot` is set:
+
+```json
+{
+  "quota": {"copilot": {"minimum_remaining_percent": 20, "minimum_remaining": 50}}
+}
+```
+
+GitHub reports a Copilot seat's monthly premium requests at `copilot_internal/user`, the endpoint Copilot's own editors read. review-pr calls it as `gh api copilot_internal/user` with gh's own login and reads no token file; the reading is that of the account gh is logged in with, which may differ from the account Pi uses. What is left is `quota_snapshots.premium_interactions.percent_remaining` rounded down, with `remaining` and `entitlement` as counts; the reset comes from `quota_reset_date_utc`. A reading is cached for a minute under `${XDG_CACHE_HOME:-$HOME/.cache}/review-pr/quota-copilot.json`.
+
+`quota.copilot` holds `minimum_remaining_percent` (0 to 100), `minimum_remaining` (a whole number of premium requests), or both; an empty object, another key or a value out of range is refused when the configuration loads. Undercutting either minimum is short. A seat with unlimited premium requests is never short.
+
+An agent counts as Copilot when its `type`, or its key when it has no `type`, is `pi` and its model starts with `github-copilot/`; for the synthesizer the model is `finalization.model` when one is set, and for the fallback `finalization.fallback_model`. The checks:
+
+- A run -- new, resumed, or `--rerun-final` -- whose synthesizer or fallback synthesizer is a Copilot agent is refused when the premium requests are short. Copilot reviewers do not refuse a run.
+- Before the primary review and the cross-review, Copilot reviewers share one reading; when it is short they are not started for that phase and count as reviewers the phase lost, so the [quorum](#reviewer-quorum) decides whether the run goes on.
+- Before the final synthesis and the standalone comparison, a Copilot synthesizer short of quota fails that step before it starts; the inputs stay for `--run` to resume.
+- Copilot bills premium requests past the entitlement instead of refusing them, so a quota that cannot be read -- gh missing or logged out, a failing call, an answer without `premium_interactions`, or no answer within `REVIEW_PR_QUOTA_TIMEOUT_SECONDS` -- counts as short, and the log says it could not be read. The Codex and Claude checks go on in that case.
+
+`review-pr quota copilot` prints the premium requests left, as a share and a count, with the reset; `--json` prints the reading. It exits 0 when the quota was read, 1 when it is unavailable, and 2 when GitHub answered in a shape review-pr does not know. `review-pr quota` without a provider never asks GitHub for Copilot.
+
 ## Built-in agents, models, and reasoning effort
 
 `effort` may also be `auto`, which means the same as leaving it empty: no effort flag is sent and the CLI uses its own default. It is a name for that, not a value forwarded to the provider — neither CLI accepts `auto` as a level. `claude --effort auto` warns that the value is unknown and falls back to its default, and Codex answers the request with HTTP 400.

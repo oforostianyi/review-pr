@@ -55,5 +55,10 @@ assert_eq 'number,object' \
 assert_eq '1|^(5h|weekly|fable|opus|sonnet)$' \
     "$(jq -r '.properties.quota.properties.claude.properties.minimum_remaining_percent.oneOf[] | select(.type == "object") | "\(.minProperties)|\(.propertyNames.pattern)"' "$schema")" \
     'and names exactly the windows the orchestrator accepts'
+# quota.copilot takes a share, a count, or both, and refuses an empty object
+# as the orchestrator does.
+assert_eq '1|minimum_remaining,minimum_remaining_percent|false' \
+    "$(jq -r '.properties.quota.properties.copilot | "\(.minProperties)|\(.properties | keys | join(","))|\(.additionalProperties)"' "$schema")" \
+    'the schema accepts exactly the Copilot minimums the orchestrator accepts'
 
 printf '%s assertions passed.\n' "$TEST_ASSERTIONS"

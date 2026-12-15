@@ -737,6 +737,20 @@ The checks run where the Codex ones do: a run whose synthesizer, fallback synthe
 
 `review-pr quota claude` shows the same readings for the models a run of the configuration would use, and `--json` prints them as an array. `review-pr quota` without a provider stays Codex only, so nothing is spent on a probe unless Claude is asked for.
 
+## Check the Copilot quota before a run
+
+A Pi agent on a `github-copilot/` model spends the monthly premium requests of a Copilot seat. Copilot does not stop when they run out: on a plan that permits overage it bills every further request. The check is off until the configuration asks for it:
+
+```json
+"quota": {"copilot": {"minimum_remaining_percent": 20, "minimum_remaining": 50}}
+```
+
+`minimum_remaining_percent` is the share of the month's premium requests that must be left, `minimum_remaining` their count; either one or both, and undercutting either is short. review-pr reads the seat through `gh api copilot_internal/user`, the endpoint Copilot's own editors read, with the login gh already holds; nothing reads Pi's token file. The numbers are therefore those of the account gh is logged in with: when Pi uses another GitHub account, they are not Pi's. A reading is cached for a minute in `${XDG_CACHE_HOME:-~/.cache}/review-pr/quota-copilot.json`. A seat with unlimited premium requests is never short.
+
+A run whose synthesizer or fallback synthesizer is a Copilot agent is refused when the premium requests are short; before each phase a Copilot reviewer short of quota is set aside under the reviewer quorum; a Copilot synthesizer short of quota fails the final or the comparison before it starts. Because overage is billed rather than refused, a quota that cannot be read (gh missing or logged out, an answer review-pr does not know, no answer within `REVIEW_PR_QUOTA_TIMEOUT_SECONDS`) counts as short, unlike the Codex and Claude checks. The endpoint is not a documented API: if GitHub changes it, Copilot agents are set aside with a log line saying the quota could not be read.
+
+`review-pr quota copilot` prints what is left with the count and the reset date, and `--json` prints the reading.
+
 ```text
 Claude claude-opus-5-5
   5h             70% left   resets Thu 19 Nov 01:20
