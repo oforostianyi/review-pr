@@ -240,7 +240,7 @@ run_runner() {
 }
 
 reset_state() {
-    rm -f -- "$state"/*
+    rm -f -- "${state:?}"/*
 }
 
 leftover_workspaces() {

@@ -70,7 +70,8 @@ assert_file_contains "$show_output" 'Cross-review language: UK (Ukrainian)' 'pha
 # UA is the country code; Ukrainian is UK. A config written before still works.
 ua_config="$test_root/ua-language.json"
 jq '.languages.cross_review = "UA"' "$config_file" >"$ua_config"
-"$repo_root/bin/review-pr" --config "$ua_config" --show-config 2>&1 >"$test_root/ua-language.txt" | grep -Fq 'WARNING: languages.cross_review in' \
+"$repo_root/bin/review-pr" --config "$ua_config" --show-config 2>"$test_root/ua-language.err" >"$test_root/ua-language.txt" || :
+grep -Fq 'WARNING: languages.cross_review in' "$test_root/ua-language.err" \
     && pass 'a config that says UA is read as UK with a warning naming the field' \
     || fail 'a config that says UA must warn and name languages.cross_review'
 assert_file_contains "$test_root/ua-language.txt" 'Cross-review language: UK (Ukrainian)' 'and reviews in Ukrainian as before'

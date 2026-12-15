@@ -647,7 +647,7 @@ assert_eq "$(LC_ALL=C TZ=America/New_York date_at '+%a %d %b %H:%M')" "$(format_
 # The console is English, so the reset time is too, whatever the locale: under
 # Polish, bash printed "czw 09 paź" and date "czw. 09 paź" (or English on macOS).
 foreign_locale="" foreign_locpath=""
-foreign_locale=$(locale -a 2>/dev/null | grep -Eim1 '^(pl_PL|de_DE|fr_FR|uk_UA)\.utf-?8$' || true)
+foreign_locale=$(grep -Eim1 '^(pl_PL|de_DE|fr_FR|uk_UA)\.utf-?8$' < <(locale -a 2>/dev/null) || true)
 if [[ -z "$foreign_locale" ]] && command -v localedef >/dev/null 2>&1 \
     && [[ -f /usr/share/i18n/locales/pl_PL ]]; then
     # Under the suite's directory, so its EXIT trap removes it on any exit.
