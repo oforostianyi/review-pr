@@ -132,11 +132,76 @@ status=0; quota=$(read_claude_quota mock-odd) || status=$?
 assert_eq '2|false' "${status}|$(jq -r '.available' <<<"$quota")" 'an event without unifiedWindows has a shape review-pr does not know'
 
 fresh
+stream mock-empty '{"status":"allowed","unifiedWindows":{}}'
+status=0; quota=$(read_claude_quota mock-empty) || status=$?
+assert_eq '2|false' "${status}|$(jq -r '.available' <<<"$quota")" \
+    'an event whose unifiedWindows is empty has a shape review-pr does not know'
+stream mock-bare '{"status":"allowed","unifiedWindows":{"five_hour":{"resetsAt":1795006800}}}'
+status=0; quota=$(read_claude_quota mock-bare) || status=$?
+assert_eq 2 "$status" 'and so does one whose windows carry neither a utilization nor a rejection'
+QUOTA_CLAUDE_MINIMUM=15
+empty_log=$(claude_model_short mock-empty 2>&1) || :
+assert_false 'such an event never logs an empty summary' grep -q 'Claude quota: mock-empty: *$' <<<"$empty_log"
+assert_true 'but says the quota could not be read' grep -q 'Claude quota for mock-empty could not be read' <<<"$empty_log"
+QUOTA_CLAUDE_MINIMUM=""
+
+fresh
+stream mock-text-reset '{"unifiedWindows":{"five_hour":{"utilization":0.5,"resetsAt":"1795006800","status":"allowed"},"seven_day":{"utilization":0.5,"resetsAt":"2026-11-22T14:00:00.250Z","status":"allowed"},"seven_day_sonnet":{"utilization":0.5,"resetsAt":"soon","status":"allowed"}}}'
+quota=$(read_claude_quota mock-text-reset)
+assert_eq '2026-11-18T13:00:00Z|1795006800' "$(jq -r '.windows[0] | "\(.reset_at)|\(.reset_epoch)"' <<<"$quota")" \
+    'a reset given as a numeric string is still read'
+assert_eq '2026-11-22T14:00:00Z|1795356000' "$(jq -r '.windows[1] | "\(.reset_at)|\(.reset_epoch)"' <<<"$quota")" \
+    'and so is one given as an ISO time'
+assert_eq 'null|null' "$(jq -r '.windows[2] | "\(.reset_at)|\(.reset_epoch)"' <<<"$quota")" \
+    'while one that is neither leaves both empty instead of keeping the raw text'
+
+fresh
 stream mock-fable "$fable_info"
 started=$EPOCHSECONDS
 status=0; FAKE_CLAUDE_SLEEP=5 REVIEW_PR_QUOTA_TIMEOUT_SECONDS=1 read_claude_quota mock-fable >/dev/null || status=$?
 assert_eq 1 "$status" 'a probe that hangs is unavailable'
 assert_true 'and is given up after the quota timeout' test "$((EPOCHSECONDS - started))" -le 3
+
+assert_eq 20 "$(REVIEW_PR_QUOTA_TIMEOUT_SECONDS=0 quota_timeout_seconds)" \
+    'a quota timeout of 0 does not leave a probe without one: the default is used'
+assert_eq 20 "$(REVIEW_PR_QUOTA_TIMEOUT_SECONDS=soon quota_timeout_seconds)" 'and so does one that is not a number'
+assert_eq 7 "$(REVIEW_PR_QUOTA_TIMEOUT_SECONDS=07 quota_timeout_seconds)" 'a whole number above zero is kept'
+
+# A stop while the probe waits removes the probe's temporary directory; the
+# command substitution it runs in used to die before its rm.
+probe_tmp="$suite_root/probe-tmp"
+mkdir -p -- "$probe_tmp"
+stopped_marker="$suite_root/probe-started"
+cat >"$fake_bin/claude-slow" <<'FAKE'
+#!/usr/bin/env bash
+: >"$PROBE_STARTED"
+sleep 30
+FAKE
+chmod +x "$fake_bin/claude-slow"
+fresh
+set -m
+(
+    claude() { "$fake_bin/claude-slow" "$@"; }
+    export -f claude
+    TMPDIR=$probe_tmp PROBE_STARTED=$stopped_marker REVIEW_PR_QUOTA_TIMEOUT_SECONDS=30 read_claude_quota mock-fable >/dev/null 2>&1
+) &
+probe_job=$!
+set +m
+for _ in $(seq 1 100); do
+    [[ ! -e "$stopped_marker" ]] || break
+    sleep 0.1
+done
+assert_file_exists "$stopped_marker" 'the slow probe started'
+kill -TERM -- "-${probe_job}" 2>/dev/null || :
+wait "$probe_job" 2>/dev/null || :
+# The job's own shell ends at once; the probe's shell below it cleans up as
+# soon as its stopped child is gone.
+for _ in $(seq 1 50); do
+    leftovers=$(find "$probe_tmp" -mindepth 1 -maxdepth 1 -name 'review-pr-claude-quota.*' | wc -l)
+    (( leftovers == 0 )) && break
+    sleep 0.1
+done
+assert_eq 0 "${leftovers// /}" 'a probe stopped while it waits leaves no temporary directory behind'
 
 fresh
 status=0; PATH=/usr/bin:/bin read_claude_quota mock-fable >/dev/null || status=$?
@@ -235,6 +300,16 @@ QUOTA_CLAUDE_MINIMUM='{"5h":15,"weekly":3,"fable":3}'
 claude_agents_short_of_quota primary claude-a 2>/dev/null
 assert_eq 'claude-a' "${CLAUDE_QUOTA_SKIPPED_AGENTS[*]}" 'a model short of its own weekly window is set aside'
 assert_true 'naming that window' grep -q 'fable has 1% left, below its 3% minimum' <<<"$CLAUDE_QUOTA_SHORTFALL"
+
+fresh
+stream mock-fable "$fable_short_info"
+stream mock-haiku "$short_info"
+claude_agents_short_of_quota primary claude-a claude-h 2>/dev/null
+assert_eq 'claude-a claude-h' "${CLAUDE_QUOTA_SKIPPED_AGENTS[*]}" 'agents on two short models are both set aside'
+assert_eq 'mock-fable: fable has 1% left, below its 3% minimum, until 2026-11-22T14:00:00Z' \
+    "${CLAUDE_QUOTA_AGENT_SHORTFALL[claude-a]}" "each is given its own model's shortfall"
+assert_false "and not another model's" grep -q 'mock-haiku' <<<"${CLAUDE_QUOTA_AGENT_SHORTFALL[claude-a]}"
+assert_true 'the phase log still names both' grep -q 'mock-fable.*; mock-haiku' <<<"$CLAUDE_QUOTA_SHORTFALL"
 
 # An agent without a model runs on whatever default its settings pick, while
 # the probe, which loads no settings, reads the CLI's own default: a minimum for

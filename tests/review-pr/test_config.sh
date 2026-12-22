@@ -591,4 +591,17 @@ for invalid in '{}' '{"minimum_remaining_percent": 101}' '{"minimum_remaining_pe
         "a Copilot minimum of ${invalid} is refused, naming the key"
 done
 
+
+# A null where a quota belongs is a mistake worth naming: it used to pass the
+# problem list and leave only the bare "Invalid configuration" line.
+for provider in codex claude copilot; do
+    null_quota="$test_root/quota-null-${provider}.json"
+    jq --arg provider "$provider" '.quota = {($provider): null}' "$config_file" >"$null_quota"
+    assert_file_contains <(config_error "$null_quota") "quota.${provider} is null; remove it to check no" \
+        "quota.${provider}: null is refused with a reason"
+done
+null_quota="$test_root/quota-null.json"
+jq '.quota = null' "$config_file" >"$null_quota"
+assert_file_contains <(config_error "$null_quota") 'quota is null; remove it to check no quota' \
+    'and so is quota: null'
 printf '%s assertions passed.\n' "$TEST_ASSERTIONS"

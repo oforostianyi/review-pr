@@ -4,6 +4,21 @@ All notable changes to `review-pr` are documented in this file. The project foll
 
 ## [Unreleased]
 
+### Fixed
+
+- `REVIEW_PR_QUOTA_TIMEOUT_SECONDS=0`, or a value that is not a whole number, no longer leaves a
+  quota probe without a timeout; the default of 20 seconds is used instead.
+- `quota: null` and `quota.codex`, `quota.claude` or `quota.copilot` set to `null` are refused
+  with a reason instead of only the bare "Invalid review-pr JSON configuration" line.
+- A Claude reviewer set aside for a phase names only its own model's shortfall, not every short
+  model's.
+- A Claude `rate_limit_event` whose windows are empty, or carry neither a utilization nor a
+  rejection, reads as a shape review-pr does not know instead of logging an empty summary.
+- A Codex or Claude reset given as a numeric string or an ISO time is still read; one that is
+  neither leaves the reset empty instead of keeping the raw text.
+- Stopping review-pr while a Codex, Claude or Copilot quota probe waits no longer leaves its
+  temporary directory behind, nor a `codex app-server` it started.
+
 ## [1.32.0] - 2026-12-15
 
 ### Added

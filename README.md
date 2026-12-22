@@ -649,7 +649,8 @@ given to:
 - `REVIEW_PR_SCRATCH_DIR=<path>` or `work` chooses where a run keeps its intermediate files; see
   below.
 - `REVIEW_PR_QUOTA_TIMEOUT_SECONDS=<n>` sets how long `review-pr quota` and the quota checks wait
-  for `codex app-server` or the Claude Code probe to answer; the default is 20.
+  for `codex app-server`, the Claude Code probe or `gh` to answer; the default is 20, also used
+  when the value is 0 or not a whole number, so a probe always has a timeout.
 - `REVIEW_PR_BASH=<path>` names the Bash 5.1 or newer that the launcher and installer use.
 
 ```bash

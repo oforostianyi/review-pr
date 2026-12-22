@@ -217,6 +217,7 @@ CODEX_QUOTA_SHORTFALL=""
 CODEX_QUOTA_SUMMARY=""
 declare -a CODEX_QUOTA_SKIPPED_AGENTS=()
 CLAUDE_QUOTA_SHORTFALL=""
+declare -A CLAUDE_QUOTA_AGENT_SHORTFALL=()
 CLAUDE_QUOTA_SUMMARY=""
 declare -a CLAUDE_QUOTA_SKIPPED_AGENTS=()
 QUOTA_COPILOT_MINIMUM=""
@@ -406,7 +407,11 @@ readonly CODEX_QUOTA_WINDOW_NAME_JQ='
                | (.count | tonumber) * ({"m": 1, "h": 60, "d": 1440}[.unit]) | window_name == $key] | any);
 '
 readonly CODEX_QUOTA_NORMALIZE_JQ="${CODEX_QUOTA_WINDOW_NAME_JQ}"'
-    def instant: if type == "number" then todate else null end;
+    def epoch_of:
+        if type == "number" then floor
+        elif type == "string" then (tonumber? // (sub("\\.[0-9]+"; "") | fromdateiso8601?) // null) | if type == "number" then floor else null end
+        else null end;
+    def instant: epoch_of | if . == null then null else todate end;
     def window($bucket; $slot):
         select(type == "object") |
         {bucket: $bucket, slot: $slot,
@@ -414,7 +419,7 @@ readonly CODEX_QUOTA_NORMALIZE_JQ="${CODEX_QUOTA_WINDOW_NAME_JQ}"'
          window_minutes: (.windowDurationMins // null),
          used_percent: (.usedPercent // null),
          remaining_percent: (if (.usedPercent | type) == "number" then ([0, 100 - .usedPercent] | max) else null end),
-         reset_at: (.resetsAt | instant), reset_epoch: (.resetsAt // null)};
+         reset_at: (.resetsAt | instant), reset_epoch: (.resetsAt | epoch_of)};
     .result as $result |
     (($result.rateLimitsByLimitId // {}) | [.[] | objects]) as $by_id |
     (if ($by_id | length) > 0 then $by_id else [$result.rateLimits | objects] end) as $buckets |
@@ -428,10 +433,36 @@ readonly CODEX_QUOTA_NORMALIZE_JQ="${CODEX_QUOTA_WINDOW_NAME_JQ}"'
             {bucket: $bucket, slot: "spend-control", name: "spend control", window_minutes: null,
              used: (.used // null), limit: (.limit // null), used_percent: null,
              remaining_percent: (.remainingPercent // null),
-             reset_at: (.resetsAt | instant), reset_epoch: (.resetsAt // null)})],
+             reset_at: (.resetsAt | instant), reset_epoch: (.resetsAt | epoch_of)})],
      credits: ($buckets[0].credits // $result.rateLimits.credits? // null),
      checked_at: (now | todate), source: "codex-app-server"}
 '
+
+# The seconds a quota probe may take: REVIEW_PR_QUOTA_TIMEOUT_SECONDS when it
+# is a whole number above zero, else 20. A probe is never left without a
+# timeout: 0 would let a hung CLI hold the run before it starts.
+quota_timeout_seconds() {
+    local timeout="${REVIEW_PR_QUOTA_TIMEOUT_SECONDS:-20}"
+
+    [[ "$timeout" =~ ^[0-9]+$ ]] && (( 10#$timeout > 0 )) || timeout=20
+    printf '%s\n' "$((10#$timeout))"
+}
+
+# A probe runs in a command substitution of its own; these traps replace, in
+# that subshell only, the run's, so a stop while the probe waits removes its
+# temporary directory and, when given, ends the process it started.
+remove_probe_files_on_signal() {
+    local cleanup
+
+    printf -v cleanup 'rm -rf -- %q' "$1"
+    [[ -z "${2:-}" ]] || printf -v cleanup 'kill %q 2>/dev/null; %s' "$2" "$cleanup"
+    # shellcheck disable=SC2064 # The paths are fixed now, quoted with %q.
+    trap "${cleanup}; exit 129" HUP
+    # shellcheck disable=SC2064
+    trap "${cleanup}; exit 130" INT
+    # shellcheck disable=SC2064
+    trap "${cleanup}; exit 143" TERM
+}
 
 # Asks a short-lived `codex app-server` for its rate limits and prints the raw
 # response line. Returns 1 when Codex is missing or does not answer, and the
@@ -456,17 +487,20 @@ quota_rpc_answered() {
 
 codex_app_server_rate_limits() {
     local directory fifo output writer pid deadline response="" pause_fd
-    local timeout=${REVIEW_PR_QUOTA_TIMEOUT_SECONDS:-20}
+    local timeout
+    timeout=$(quota_timeout_seconds)
 
     command -v codex >/dev/null 2>&1 || return 1
     command -v mkfifo >/dev/null 2>&1 || return 1
     directory=$(mktemp -d "${TMPDIR:-/tmp}/review-pr-quota.XXXXXX") || return 1
+    remove_probe_files_on_signal "$directory"
     fifo="$directory/in"
     output="$directory/out"
     mkfifo -- "$fifo" "$directory/pause" || { rm -rf -- "$directory"; return 1; }
     : >"$output"
     codex app-server <"$fifo" >"$output" 2>/dev/null &
     pid=$!
+    remove_probe_files_on_signal "$directory" "$pid"
     exec {writer}>"$fifo"
     # A write goes through a subshell: if the app server has already gone, the
     # SIGPIPE ends that subshell, not the run.
@@ -543,9 +577,17 @@ readonly CLAUDE_QUOTA_NORMALIZE_JQ='
     def window_name:
         {"five_hour": "5h", "seven_day": "weekly", "seven_day_overage_included": "fable",
          "seven_day_opus": "opus", "seven_day_sonnet": "sonnet"}[.] // .;
-    def instant: if type == "number" then todate else null end;
+    def epoch_of:
+        if type == "number" then floor
+        elif type == "string" then (tonumber? // (sub("\\.[0-9]+"; "") | fromdateiso8601?) // null) | if type == "number" then floor else null end
+        else null end;
+    def instant: epoch_of | if . == null then null else todate end;
     .rate_limit_info as $info |
     if ($info.unifiedWindows | type) != "object" then error("no unifiedWindows") else . end |
+    # A window without a utilization or a status says nothing to check against,
+    # and an event made only of those reads as a shape review-pr does not know.
+    if [$info.unifiedWindows[] | objects | select((.utilization | type) == "number" or .status == "rejected")] | length == 0
+    then error("no usable window") else . end |
     {provider: "claude", model: (if $model == "" then null else $model end), available: true,
      windows: [$info.unifiedWindows | to_entries[] | select(.value | type == "object") |
         .key as $key | .value as $window |
@@ -555,7 +597,7 @@ readonly CLAUDE_QUOTA_NORMALIZE_JQ='
              elif $used == null then null
              else ([0, 100 - $used] | max) end),
          status: ($window.status // null),
-         reset_at: ($window.resetsAt | instant), reset_epoch: ($window.resetsAt // null)}],
+         reset_at: ($window.resetsAt | instant), reset_epoch: ($window.resetsAt | epoch_of)}],
      overage: {enabled: ($info.overageEnabled | if type == "boolean" then . else null end),
               in_use: ($info.isUsingOverage | if type == "boolean" then . else null end)},
      checked_at: (now | todate), source: "claude-rate-limit-event"}
@@ -569,12 +611,14 @@ readonly CLAUDE_QUOTA_NORMALIZE_JQ='
 # REVIEW_PR_QUOTA_TIMEOUT_SECONDS without reporting its limits.
 claude_rate_limit_event() {
     local model=$1 directory event=""
-    local timeout=${REVIEW_PR_QUOTA_TIMEOUT_SECONDS:-20}
+    local timeout
+    timeout=$(quota_timeout_seconds)
     local -a model_arguments=()
 
     command -v claude >/dev/null 2>&1 || return 1
     [[ -z "$model" ]] || model_arguments=(--model "$model")
     directory=$(mktemp -d "${TMPDIR:-/tmp}/review-pr-claude-quota.XXXXXX") || return 1
+    remove_probe_files_on_signal "$directory"
     # The stream goes to a file, not a pipe: a process the CLI left behind
     # after the timeout stopped it would hold a pipe open until it ended.
     (cd -- "$directory" && run_with_agent_timeout "$timeout" "Claude quota probe" claude -p \
@@ -661,7 +705,8 @@ readonly COPILOT_QUOTA_NORMALIZE_JQ='
 # shape the normalizer does not know.
 read_copilot_quota() {
     local cache_dir="${XDG_CACHE_HOME:-${HOME}/.cache}/review-pr" cache_file directory status=0 normalized
-    local timeout=${REVIEW_PR_QUOTA_TIMEOUT_SECONDS:-20}
+    local timeout
+    timeout=$(quota_timeout_seconds)
 
     cache_file="${cache_dir}/quota-copilot.json"
     if [[ -s "$cache_file" ]] && jq -e --argjson now "$EPOCHSECONDS" \
@@ -675,6 +720,7 @@ read_copilot_quota() {
         return 1
     fi
     directory=$(mktemp -d "${TMPDIR:-/tmp}/review-pr-copilot-quota.XXXXXX") || return 1
+    remove_probe_files_on_signal "$directory"
     run_with_agent_timeout "$timeout" "Copilot quota" env GH_PROMPT_DISABLED=1 gh api copilot_internal/user \
         </dev/null >"${directory}/answer" 2>/dev/null || status=$?
     if (( status != 0 )); then
@@ -1649,9 +1695,10 @@ claude_agents_short_of_quota() {
     local phase=$1
     shift
     local agent model shortfalls=""
-    local -A verdict=()
+    local -A verdict=() model_shortfall=()
 
     CLAUDE_QUOTA_SKIPPED_AGENTS=()
+    CLAUDE_QUOTA_AGENT_SHORTFALL=()
     CLAUDE_QUOTA_SHORTFALL=""
     [[ -n "$QUOTA_CLAUDE_MINIMUM" ]] || return 0
     for agent in "$@"; do
@@ -1660,12 +1707,16 @@ claude_agents_short_of_quota() {
         if [[ -z "${verdict["m:${model}"]:-}" ]]; then
             if claude_model_short "$model"; then
                 verdict["m:${model}"]=short
+                model_shortfall["m:${model}"]=$CLAUDE_QUOTA_SHORTFALL
                 shortfalls+="${shortfalls:+; }${CLAUDE_QUOTA_SHORTFALL}"
             else
                 verdict["m:${model}"]=enough
             fi
         fi
-        [[ "${verdict["m:${model}"]}" != short ]] || CLAUDE_QUOTA_SKIPPED_AGENTS+=("$agent")
+        if [[ "${verdict["m:${model}"]}" == short ]]; then
+            CLAUDE_QUOTA_SKIPPED_AGENTS+=("$agent")
+            CLAUDE_QUOTA_AGENT_SHORTFALL[$agent]=${model_shortfall["m:${model}"]}
+        fi
     done
     CLAUDE_QUOTA_SHORTFALL=$shortfalls
     (( ${#CLAUDE_QUOTA_SKIPPED_AGENTS[@]} > 0 )) || return 0
@@ -2495,10 +2546,14 @@ describe_configuration_problems() {
             (if type != "object" then "the configuration is \(type), not an object" else empty end),
             ((keys_unsorted - ["$schema", "agents", "default_repository", "execution", "finalization", "language", "languages", "profiles", "prompts", "quota", "reporting", "repositories", "review_repository", "reviews_directory", "reviewers", "status", "status_interval_seconds", "synthesizer", "timezone"])[]
                 | "unknown top-level key \(tojson)"),
-            (if .quota == null then empty
+            (if has("quota") | not then empty
+             elif .quota == null
+             then "quota is null; remove it to check no quota, or give it codex, claude or copilot"
              elif (.quota | type) != "object" or ((.quota | keys) - ["codex", "claude", "copilot"] | length) > 0
              then "quota may hold only codex, claude and copilot"
-             elif .quota.codex == null then empty
+             elif .quota | has("codex") | not then empty
+             elif .quota.codex == null
+             then "quota.codex is null; remove it to check no Codex quota, or give it minimum_remaining_percent"
              elif (.quota.codex | type) != "object" or ((.quota.codex | keys) - ["minimum_remaining_percent"] | length) > 0
              then "quota.codex may hold only minimum_remaining_percent"
              elif (.quota.codex.minimum_remaining_percent | type) == "object" then
@@ -2516,7 +2571,9 @@ describe_configuration_problems() {
                   or .quota.codex.minimum_remaining_percent < 0 or .quota.codex.minimum_remaining_percent > 100
              then "quota.codex.minimum_remaining_percent is \(.quota.codex.minimum_remaining_percent | tojson); it must be a number from 0 to 100, or an object with a minimum per window such as {\"5h\": 15, \"weekly\": 3}"
              else empty end),
-            (if (.quota | type) != "object" or .quota.claude == null then empty
+            (if (.quota | type) != "object" or (.quota | has("claude") | not) then empty
+             elif .quota.claude == null
+             then "quota.claude is null; remove it to check no Claude quota, or give it minimum_remaining_percent"
              elif (.quota.claude | type) != "object" or (.quota.claude | has("minimum_remaining_percent") | not)
                   or ((.quota.claude | keys) - ["minimum_remaining_percent"] | length) > 0
              then "quota.claude may hold only minimum_remaining_percent"
@@ -2535,7 +2592,9 @@ describe_configuration_problems() {
                   or .quota.claude.minimum_remaining_percent < 0 or .quota.claude.minimum_remaining_percent > 100
              then "quota.claude.minimum_remaining_percent is \(.quota.claude.minimum_remaining_percent | tojson); it must be a number from 0 to 100, or an object with a minimum per window such as {\"5h\": 15, \"weekly\": 3, \"fable\": 3}"
              else empty end),
-            (if (.quota | type) != "object" or .quota.copilot == null then empty
+            (if (.quota | type) != "object" or (.quota | has("copilot") | not) then empty
+             elif .quota.copilot == null
+             then "quota.copilot is null; remove it to check no Copilot quota, or give it minimum_remaining_percent or minimum_remaining"
              elif (.quota.copilot | type) != "object"
                   or ((.quota.copilot | keys) - ["minimum_remaining_percent", "minimum_remaining"] | length) > 0
                   or ((.quota.copilot | keys) | length) == 0
@@ -11903,7 +11962,7 @@ run_review_phase() {
                 set_dashboard_status "$dashboard_section" "$agent" FAILED "" "$now" "$now" ""
             elif [[ " ${CLAUDE_QUOTA_SKIPPED_AGENTS[*]} " == *" ${agent} "* ]]; then
                 now=$EPOCHSECONDS
-                exhausted_failures+=("${agent} (Claude quota below its minimum: ${CLAUDE_QUOTA_SHORTFALL}; 0 attempts)")
+                exhausted_failures+=("${agent} (Claude quota below its minimum: ${CLAUDE_QUOTA_AGENT_SHORTFALL[$agent]:-${CLAUDE_QUOTA_SHORTFALL}}; 0 attempts)")
                 PHASE_AGENT_STATUSES[$agent]=failed
                 set_dashboard_status "$dashboard_section" "$agent" FAILED "" "$now" "$now" ""
             elif [[ " ${COPILOT_QUOTA_SKIPPED_AGENTS[*]} " == *" ${agent} "* ]]; then
