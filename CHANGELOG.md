@@ -4,6 +4,8 @@ All notable changes to `review-pr` are documented in this file. The project foll
 
 ## [Unreleased]
 
+## [1.33.0] - 2026-12-27
+
 ### Added
 
 - `review-pr bench-fixture <directory> --from <run directory>...` freezes one pull-request state
