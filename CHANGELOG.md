@@ -17,8 +17,9 @@ All notable changes to `review-pr` are documented in this file. The project foll
   earlier bench, whose candidate then becomes a golden reviewer, as a reference for the next ones.
 - `review-pr bench <fixture> --agent <name>...` measures a candidate reviewer offline: for each
   repetition (`--repeat`), its primary review and its cross-review of the golden primaries
-  (`--golden` narrows them, `--phase` runs one), with prompts built from the fixture and no GitHub
-  call, partner reviewer or final synthesis. It reviews the dedicated checkout at the fixture head
+  (`--golden` narrows them, `--phase` runs one), with prompts built from the fixture and no
+  partner reviewer, final synthesis or GitHub call (but the Copilot quota reading for a Copilot
+  candidate when `quota.copilot` is set). It reviews the dedicated checkout at the fixture head
   under the run lock, and writes per-repetition findings, usage and a `bench-result.json` (status,
   coverage of the golden records, recovery diagnostics, tokens), a `bench.json` summary and a
   `handles.json` that maps each cited `<agent> <handle>` back to its golden record. A cross-review
@@ -29,10 +30,13 @@ All notable changes to `review-pr` are documented in this file. The project foll
   uncertain), the gold findings it alone or nearly alone found, and, in its cross-review, the real
   records it confirmed or rejected, the false ones it rejected or confirmed, and the severity it
   gave them. It reads a ledger (`ledger.json`) that says what every primary record is, seeded from
-  the gold list and the first source's final synthesis.
+  the gold list and the first source's final synthesis; a ledger or a gold list that is not valid
+  is refused. Failed phases keep a row, and the cost includes failed attempts.
 - `review-pr bench-judge <fixture> --agent <name>` has one strong agent place the records the
   ledger does not cover yet, reading the code at the fixture head, and adds its entries marked as
-  not reviewed, for a person to correct.
+  not reviewed, for a person to correct. It keeps what a person wrote in the ledger meanwhile,
+  leaves out a match with a gold finding that changed meanwhile, and is not started below a
+  configured quota minimum.
 
 ## [1.32.1] - 2026-12-27
 

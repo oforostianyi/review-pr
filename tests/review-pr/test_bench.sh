@@ -216,6 +216,8 @@ assert_eq "$output/bench.json" "$(tail -n 1 "$suite_root/bench.out")" 'bench pri
 assert_eq "$head_sha" "$(git -C "$checkout" rev-parse HEAD)" 'the checkout is at the fixture head, as for a run'
 rep="$output/gamma/rep-1"
 assert_file_exists "$rep/bench-gamma-findings.json" 'the candidate primary review is kept with canonical findings'
+assert_eq "# Code Review: [PR #123](https://github.com/example/repository/pull/123) — $(jq -r '.pull_request.title' "$fixture/fixture.json")" \
+    "$(head -n 1 "$rep/bench-gamma.md")" 'with the PR header a run gives its reports'
 assert_file_exists "$rep/bench-cross-gamma-findings.json" 'and its cross-review of the golden primaries'
 assert_file_exists "$rep/bench-primary-gamma-prompt.txt" 'with the prompts it was given'
 assert_eq 'complete,complete' "$(jq -r '[.primary.status, .cross_review.status] | join(",")' "$rep/bench-result.json")" \
@@ -402,6 +404,7 @@ assert_file_not_exists "$fixture/ledger.json" 'and writes nothing: the ledger is
 # one line that is not a valid placement, which is left out.
 {
     printf '#!/usr/bin/env bash\n'
+    printf '[[ "$REVIEW_PR_OUTPUT_CONTRACT" == ndjson-v1 ]] || { echo wrong contract >&2; exit 65; }\n'
     printf 'prompt=$(cat)\n'
     printf 'gold=$(awk %s <<<"$prompt" | head -n 1)\n' "'/^===== BEGIN GOLD FINDINGS =====\$/{getline; print; exit}'"
     printf 'gold_id=$(jq -r .id <<<"$gold")\n'
@@ -456,6 +459,326 @@ expect_judge_refusal 'bench-judge takes exactly one judge' 'exactly one judge' b
 expect_judge_refusal 'bench-score takes no agent' 'only valid with contract-test, bench or bench-judge' bench-score "$fixture" --agent judge
 expect_judge_refusal '--json belongs to the reading subcommands' 'only valid for the quota, stats and bench-score' bench-judge "$fixture" --agent judge --json
 
+# The ledger is edited by hand, so what a person put there is never lost.
+score_fixture() { "$repo_root/bin/review-pr" --config "$config" bench-score "$@"; }
+judge_fixture() { PATH="$offline_bin:$PATH" "$repo_root/bin/review-pr" --config "$config" bench-judge "$@"; }
+edited="$suite_root/fixtures/edited"
+candidate_key="${scored_run}/gamma/rep-1 gamma:F-001"
+cp -R -p -- "$fixture" "$edited"
+jq -c . "$fixture/ledger.json" >"$edited/ledger.json"
+before=$(cksum <"$edited/ledger.json")
+judge_fixture "$edited" --agent judge --dry-run >/dev/null 2>&1
+assert_eq "$before" "$(cksum <"$edited/ledger.json")" 'a dry run with nothing to judge leaves the ledger alone'
+
+printf '{"entries": {"broken"' >"$edited/ledger.json"
+expect_judge_refusal 'bench-score refuses a ledger that does not parse' 'ledger is not valid' bench-score "$edited"
+expect_judge_refusal 'and so does bench-judge' 'ledger is not valid' bench-judge "$edited" --agent judge
+assert_eq '{"entries": {"broken"' "$(cat -- "$edited/ledger.json")" 'which does not write over it'
+jq --arg k "$candidate_key" '.entries[$k].verdict = "maybe"' "$fixture/ledger.json" >"$edited/ledger.json"
+expect_judge_refusal 'an unknown verdict in the ledger is refused' 'ledger is not valid' bench-score "$edited"
+
+# The judge works for minutes; an entry a person writes meanwhile is kept.
+jq --arg k "$candidate_key" 'del(.entries[$k])' "$fixture/ledger.json" >"$edited/ledger.json"
+{
+    printf '#!/usr/bin/env bash\n'
+    printf 'jq %s %q >%q && mv -- %q %q\n' "'.entries[\"by hand\"] = {verdict: \"false\", gold: [], by: \"person\", reviewed: true}'" \
+        "$edited/ledger.json" "$suite_root/edited.tmp" "$suite_root/edited.tmp" "$edited/ledger.json"
+    printf 'exec %q "$@"\n' "$suite_root/judge-runner.sh"
+} >"$suite_root/slow-judge.sh"
+chmod +x "$suite_root/slow-judge.sh"
+jq --arg runner "$suite_root/slow-judge.sh" \
+    '.agents["slow-judge"] = (.agents.judge + {runner: $runner})
+     | .agents["copilot-judge"] = {type: "pi", enabled: false, model: "github-copilot/mock"}
+     | .quota = {copilot: {minimum_remaining_percent: 20}}' "$config" >"$config.tmp"
+mv -- "$config.tmp" "$config"
+judge_fixture "$edited" --agent slow-judge >/dev/null 2>"$suite_root/err" || { cat "$suite_root/err" >&2; fail 'the slow judge runs'; }
+assert_eq 'person|judge:slow-judge' \
+    "$(jq -r --arg k "$candidate_key" '"\(.entries["by hand"].by)|\(.entries[$k].by)"' "$edited/ledger.json")" \
+    'an entry written while the judge worked is kept beside those it placed'
+
+# The judge is held to the quota minimums; an unreadable Copilot quota is short.
+printf '#!/usr/bin/env bash\nexit 1\n' >"$suite_root/no-gh"
+chmod +x "$suite_root/no-gh"
+mkdir -p -- "$suite_root/quota-bin"
+cp -- "$suite_root/no-gh" "$suite_root/quota-bin/gh"
+printf '#!/usr/bin/env bash\n[[ "$*" != *--help* ]] || { echo --append-system-prompt; exit 0; }\n: >%q\nexit 1\n' \
+    "$suite_root/pi-called" >"$suite_root/quota-bin/pi"
+chmod +x "$suite_root/quota-bin/pi"
+jq --arg k "$candidate_key" 'del(.entries[$k])' "$fixture/ledger.json" >"$edited/ledger.json"
+quota_status=0
+XDG_CACHE_HOME="$suite_root/quota-cache" PATH="$suite_root/quota-bin:$offline_bin:$PATH" \
+    "$repo_root/bin/review-pr" --config "$config" bench-judge "$edited" --agent copilot-judge >/dev/null 2>"$suite_root/err" || quota_status=$?
+assert_eq 1 "$quota_status" 'a judge short of its quota is not started'
+assert_file_contains "$suite_root/err" 'short of its configured quota minimum' 'and the message says so'
+assert_file_not_exists "$suite_root/pi-called" 'its model is never called'
+
+# A finding taken out of the gold list no longer counts for anyone.
+jq '.findings = []' "$fixture/gold.json" >"$edited/gold.json"
+cp -- "$fixture/ledger.json" "$edited/ledger.json"
+assert_eq '0/0' "$(score_fixture "$edited" --json 2>/dev/null \
+    | jq -r '[.reviewers[] | select(.name == "gamma")][0].primary | "\(.gold_found)/\(.gold_total)"')" \
+    'a ledger entry naming a finding no longer in the gold list is not a hit'
+
+# The table: a run directory under any name, a P0 column when there is a P0, a
+# summary larger than one command-line argument, and no cut reviewer name.
+cp -- "$fixture/gold.json" "$edited/gold.json"
+assert_false 'the table has no P0 column without a P0 finding' grep -q '^Reviewer.* P0 ' "$suite_root/score.txt"
+jq '.findings[0].severity = "P0"' "$fixture/gold.json" >"$edited/gold.json"
+mv -- "$edited/runs/$scored_run" "$edited/runs/renamed"
+long_name=gamma-with-a-reviewer-name-longer-than-any-column
+jq --arg name "$long_name" '.results += [.results[0] + {agent: $name, padding: ("x" * 200000)}]' \
+    "$edited/runs/renamed/bench.json" >"$suite_root/bench.tmp"
+mv -- "$suite_root/bench.tmp" "$edited/runs/renamed/bench.json"
+score_fixture "$edited" >"$suite_root/score-edited.txt" 2>"$suite_root/err" || { cat "$suite_root/err" >&2; fail 'a large bench summary is scored'; }
+assert_true 'a P0 gold finding gets its column' grep -q '^Reviewer.* P0 ' "$suite_root/score-edited.txt"
+assert_true 'a renamed run directory is still read' grep -Eq '^gamma [0-9]{4}-[0-9]{4}/rep-1 .*1/1' "$suite_root/score-edited.txt"
+assert_true 'a summary naming findings that are not there says so' \
+    grep -Eq "^${long_name} .*unreadable, nothing to score" "$suite_root/score-edited.txt"
+assert_true 'and a long reviewer name keeps its run and repetition' \
+    grep -Eq "^${long_name} [0-9]{4}-[0-9]{4}/rep-1 " "$suite_root/score-edited.txt"
+
+# What a person corrects in the gold list takes effect, whatever bench-judge wrote
+# into the ledger from the earlier list.
+curated="$suite_root/fixtures/curated"
+cp -R -p -- "$fixture" "$curated"
+primary_of() { score_fixture "$curated" --json 2>/dev/null | jq -r --arg name "$1" "[.reviewers[] | select(.name == \$name)][0].primary | $2"; }
+assert_eq 1 "$(primary_of alpha .gold_found)" 'a reviewer named in found_by has the gold finding'
+jq '.findings[].found_by |= map(select(.agent != "alpha"))' "$fixture/gold.json" >"$curated/gold.json"
+assert_eq '0 1' "$(primary_of alpha '"\(.gold_found) \(.extra.unjudged)"')" \
+    'taken out of found_by, it no longer has it, though the ledger still holds the seed'
+
+# A candidate record the ledger calls real becomes a gold finding by its key.
+jq --arg k "$candidate_key" '.entries[$k] = {verdict: "true", gold: [], by: "person", reviewed: true}' \
+    "$fixture/ledger.json" >"$curated/ledger.json"
+for reference in "$(jq -nc --arg k "$candidate_key" '{key: $k}')" \
+    "$(jq -nc --arg run "$scored_run" '{source: ($run + "/gamma/rep-1"), agent: "gamma", source_id: "gamma:F-001"}')"; do
+    jq --argjson ref "$reference" '.findings += [{id: "G77", severity: "P2", title: "new", claim: "new", found_by: [$ref]}]' \
+        "$fixture/gold.json" >"$curated/gold.json"
+    assert_eq '["G77"]' "$(primary_of gamma '.sole | tojson')" 'a found_by entry may name a candidate record, which then counts as that finding'
+done
+
+# A gold list whose figures would contradict each other is refused.
+while IFS='|' read -r filter pattern; do
+    jq "$filter" "$fixture/gold.json" >"$curated/gold.json"
+    expect_judge_refusal "a gold list changed by ${filter} is refused" "$pattern" bench-score "$curated"
+done <<'EOF'
+.findings += [.findings[0]]|repeated id
+.findings[0].severity = "HIGH"|severity must be
+.findings[0].found_by = [{"agent": "alpha"}]|found_by entry needs
+del(.findings)|findings array
+EOF
+cp -- "$fixture/gold.json" "$curated/gold.json"
+
+# With nothing to judge the ledger is not written at all, dry run or not.
+jq -c . "$fixture/ledger.json" >"$curated/ledger.json"
+before=$(cksum <"$curated/ledger.json")
+judge_fixture "$curated" --agent judge >/dev/null 2>&1
+assert_eq "$before" "$(cksum <"$curated/ledger.json")" 'a judge with nothing to judge leaves the ledger as a person saved it'
+
+# The gold list is renumbered while the judge works: its match names another
+# defect now, so it is not taken over, and its answer is kept.
+jq --arg k "$candidate_key" 'del(.entries[$k])' "$fixture/ledger.json" >"$curated/ledger.json"
+{
+    printf '#!/usr/bin/env bash\n'
+    printf 'jq %s %q >%q && mv -- %q %q\n' "'.findings[0] |= (.title = \"another defect\" | .claim = \"another\")'" \
+        "$fixture/gold.json" "$suite_root/gold.tmp" "$suite_root/gold.tmp" "$curated/gold.json"
+    printf 'exec %q "$@"\n' "$suite_root/judge-runner.sh"
+} >"$suite_root/renumbering-judge.sh"
+printf '#!/usr/bin/env bash\n[[ "$*" != *--help* ]] || { echo --append-system-prompt; exit 0; }\nprintf "%%s\\n" "${@: -1}" >%q\nexit 1\n' \
+    "$suite_root/pi-control" >"$suite_root/offline-bin/pi"
+chmod +x "$suite_root/renumbering-judge.sh" "$suite_root/offline-bin/pi"
+jq --arg runner "$suite_root/renumbering-judge.sh" '.agents["renumbering-judge"] = (.agents.judge + {runner: $runner})
+    | .agents["pi-judge"] = {type: "pi", enabled: false, model: "local/mock"}' "$config" >"$config.tmp"
+mv -- "$config.tmp" "$config"
+judge_fixture "$curated" --agent renumbering-judge >/dev/null 2>"$suite_root/err" || { cat "$suite_root/err" >&2; fail 'the renumbering judge runs'; }
+assert_eq null "$(jq -c --arg k "$candidate_key" '.entries[$k]' "$curated/ledger.json")" \
+    'a match with a gold finding that changed while the judge worked is not taken over'
+assert_file_contains "$suite_root/err" 'gold list changed' 'and the run says so'
+assert_true 'with the placements kept beside the answer' \
+    grep -rqF "$candidate_key" "$curated/judge" --include=entries.json
+
+# Pi is told to return placements, not Markdown.
+judge_fixture "$curated" --agent pi-judge >/dev/null 2>&1 || true
+assert_file_contains "$suite_root/pi-control" 'placements as newline-delimited JSON' 'the last instruction to a Pi judge asks for placements'
+
+# What failed or was only half answered shows in the score, with what it cost.
+cp -- "$fixture/gold.json" "$curated/gold.json"
+cp -R -p -- "$suite_root/bench-failed" "$curated/runs/failed"
+printf '{"reported_total_tokens": 50000}\n' >"$curated/runs/failed/gamma/rep-1/bench-primary-gamma-error-attempt-1-usage.json"
+cross_file="$curated/runs/$scored_run/gamma/rep-1/bench-cross-gamma-findings.json"
+jq '.findings[0] as $f | .findings = [($f | .source_refs = [{agent: "alpha", source_id: "r01"}] | .classification = "REJECTED"),
+    ($f | .source_refs = [{agent: "alpha", source_id: "r01"}] | .classification = "CONFIRMED")]' "$cross_file" >"$suite_root/split.json"
+cp -- "$suite_root/split.json" "$cross_file"
+score_fixture "$curated" >"$suite_root/score-failed.txt" 2>/dev/null
+assert_true 'a failed primary review has its row' grep -Eq '^gamma .*failed, nothing to score' "$suite_root/score-failed.txt"
+assert_true 'and the tokens of its failed attempts are counted' grep -Eq '^gamma .*50k of it in failed attempts' "$suite_root/score-failed.txt"
+assert_true 'a cross-review says how many records it answered' grep -Eq '^gamma .* 1/2$' "$suite_root/score-failed.txt"
+cross_of() { score_fixture "$curated" --json 2>/dev/null | jq -c --arg run "$scored_run" '.reviewers[] | select(.name == "gamma" and .run == $run) | .cross_review | [.gold.CONFIRMED, .gold.REJECTED, .split]'; }
+assert_eq '[1,0,1]' "$(cross_of)" 'a record split into a confirmed and a rejected claim counts once, as confirmed'
+jq '.findings |= reverse' "$suite_root/split.json" >"$cross_file"
+assert_eq '[1,0,1]' "$(cross_of)" 'whichever claim comes first'
+
+# A reviewer promoted from a bench of another fixture is scored and judged, and
+# its cross-review is read by this fixture's source numbers.
+promoted="$suite_root/fixtures/promoted"
+"$repo_root/bin/review-pr" --config "$config" bench-fixture "$promoted" --from "$run_dir=alpha" --from "$output/gamma/rep-1" \
+    --from "$second_run=beta" >/dev/null 2>"$suite_root/err" || { cat "$suite_root/err" >&2; fail 'the promoted fixture builds'; }
+assert_eq 's1 s3' "$(jq -r '"\(.["alpha r01"].source) \(.["beta r02"].source)"' "$promoted"/sources/s2-*-handles.json)" \
+    'its handles name the sources as this fixture numbers them'
+score_fixture "$promoted" --json 2>/dev/null >"$score_json"
+assert_eq 'alpha,gamma,beta' "$(jq -r '[.reviewers[].name] | join(",")' "$score_json")" 'a promoted reviewer is scored in a new fixture'
+assert_eq '2 0' "$(jq -r '.reviewers[1].cross_review | "\(.records) \(.outside)"' "$score_json")" 'with its cross-review of the records held here'
+judge_fixture "$promoted" --agent judge --dry-run >"$suite_root/judge-dry.out" 2>&1
+assert_true 'and its records go to the judge' grep -Fq '"key":"s2 gamma ' "$(tail -n 1 "$suite_root/judge-dry.out")"
+
+"$repo_root/bin/review-pr" --config "$config" bench-fixture "$suite_root/fixtures/without-beta" --from "$run_dir=alpha" \
+    --from "$output/gamma/rep-1" >/dev/null 2>&1
+assert_eq '1 1' "$(score_fixture "$suite_root/fixtures/without-beta" --json 2>/dev/null \
+    | jq -r '.reviewers[1].cross_review | "\(.records) \(.outside)"')" 'a record of a reviewer the new fixture does not hold is outside it'
+
+# A salvage drops what it cannot read; the bench result says what.
+{
+    printf '#!/usr/bin/env bash\n'
+    printf '"%s/mock-agent-runner.sh" >%q || exit\n' "$test_dir" "$suite_root/whole.ndjson"
+    printf 'head -n 1 %q\nprintf %s\n' "$suite_root/whole.ndjson" "'{\"record\": \"finding\", \"source_id\": \"torn'"
+} >"$suite_root/torn-runner.sh"
+chmod +x "$suite_root/torn-runner.sh"
+jq --arg runner "$suite_root/torn-runner.sh" '.agents.zeta = {label: "Zeta", enabled: false, model: "mock-zeta", runner: $runner}' \
+    "$config" >"$config.tmp"
+mv -- "$config.tmp" "$config"
+PATH="$offline_bin:$PATH" "$repo_root/bin/review-pr" --config "$config" bench "$fixture" --agent zeta --phase primary \
+    --output "$suite_root/bench-torn" >/dev/null 2>"$suite_root/err" || { cat "$suite_root/err" >&2; fail 'a torn stream is salvaged'; }
+assert_eq 'complete 1' "$(jq -r '.primary | "\(.status) \(.salvage[0].unparseable_lines)"' "$suite_root/bench-torn/zeta/rep-1/bench-result.json")" \
+    'a salvaged primary review says in its result what was dropped'
+
+# A failed run that is being resumed is still being written.
+resuming="$suite_root/resuming"
+cp -R -p -- "$run_dir" "$resuming"
+resuming_manifest=$(find "$resuming" -name '*-manifest.json')
+jq '.status.pipeline = "failed"' "$resuming_manifest" >"$resuming_manifest.tmp" && mv -- "$resuming_manifest.tmp" "$resuming_manifest"
+printf '#!/usr/bin/env bash\nsleep 60\n:\n' >"$suite_root/review-pr-running"
+bash "$suite_root/review-pr-running" &
+running_pid=$!
+jq -c '{event: "started", at: (now | todate), pr: .pr_number, run: .timestamp, mode: "resume"}' "$resuming_manifest" \
+    | jq -c --argjson pid "$running_pid" --arg at "$(date '+%Y-%m-%dT%H:%M:%S%z')" '. + {pid: $pid, at: $at}' >>"$reviews/run-history.jsonl"
+expect_judge_refusal 'a run being resumed is refused as a source' 'being resumed' \
+    bench-fixture "$suite_root/fixtures/resuming" --from "$resuming"
+pkill -P "$running_pid" 2>/dev/null || true
+kill "$running_pid" 2>/dev/null || true
+wait "$running_pid" 2>/dev/null || true
+"$repo_root/bin/review-pr" --config "$config" bench-fixture "$suite_root/fixtures/resuming" --from "$resuming" >/dev/null 2>"$suite_root/err" \
+    || { cat "$suite_root/err" >&2; fail 'and accepted once the resume is over'; }
+
+# One judge at a time on a fixture, wherever its checkout is.
+jq --arg k "$candidate_key" 'del(.entries[$k])' "$fixture/ledger.json" >"$edited/ledger.json"
+cp -- "$fixture/gold.json" "$edited/gold.json"
+mkdir -- "$edited/.judge.lock"
+printf '%s\n' "$$" >"$edited/.judge.lock/pid"
+expect_judge_refusal 'a second judge on the same fixture is refused' 'Another bench-judge' bench-judge "$edited" --agent judge
+assert_file_exists "$edited/.judge.lock/pid" 'and leaves the lock of the first'
+printf '999999999\n' >"$edited/.judge.lock/pid"
+judge_fixture "$edited" --agent judge >/dev/null 2>"$suite_root/err" || { cat "$suite_root/err" >&2; fail 'a stale fixture lock is cleared'; }
+assert_eq '' "$(find "$edited" -maxdepth 1 -name '.?*')" 'a judge leaves neither its lock nor a temporary file'
+
+# An edit saved between reading the ledger and replacing it starts the merge over.
+race="$suite_root/race"
+mkdir -p -- "$race/sources"
+cp -- "$fixture/gold.json" "$race/gold.json"
+printf '{"entries": {}}\n' >"$race/ledger.json"
+printf '{"judged": {"verdict": "false", "gold": [], "by": "judge:x"}}\n' >"$suite_root/race-entries.json"
+cat >"$suite_root/race.sh" <<'EOF'
+export REVIEW_PR_LIBRARY_MODE=true
+race=$2 entries=$3
+source "$1" --
+BENCH_FIXTURE_DIR=$race WORK_DIR=$race REPORT_STEM=race
+bench_load_gold
+mktemp() {
+    if [[ "$1" == *ledger.json.tmp* && ! -e "$race/edited" ]]; then
+        : >"$race/edited"
+        printf '{"entries": {"hand": {"verdict": "true", "gold": [], "by": "person"}}}\n' >"$race/ledger.json"
+    fi
+    command mktemp "$@"
+}
+bench_publish_ledger "$entries" "$race/merged"
+EOF
+bash "$suite_root/race.sh" "$repo_root/bin/review-pr" "$race" "$suite_root/race-entries.json" 2>/dev/null
+assert_eq 'judge:x person' "$(jq -r '"\(.entries.judged.by) \(.entries.hand.by)"' "$race/ledger.json")" \
+    'an edit saved while the ledger is merged is kept'
+
+# Usage of a shape nobody expects, or none at all, does not stop the bench.
+case_number=0
+for usage in '[]' '' '{"model": "mock-eta", "reported_total_tokens": "120"}'; do
+    case_number=$((case_number + 1))
+    {
+        printf '#!/usr/bin/env bash\n"%s/mock-agent-runner.sh" || exit\n' "$test_dir"
+        printf 'printf %%s %q >"$REVIEW_PR_USAGE_JSON"\n' "$usage"
+    } >"$suite_root/usage-runner.sh"
+    chmod +x "$suite_root/usage-runner.sh"
+    jq --arg runner "$suite_root/usage-runner.sh" '.agents.eta = {label: "Eta", enabled: false, model: "mock-eta", runner: $runner}' \
+        "$config" >"$config.tmp"
+    mv -- "$config.tmp" "$config"
+    PATH="$offline_bin:$PATH" "$repo_root/bin/review-pr" --config "$config" bench "$fixture" --agent eta --phase primary \
+        --output "$suite_root/bench-eta-$case_number" >/dev/null 2>"$suite_root/err" \
+        || { cat "$suite_root/err" >&2; fail "usage ${usage:-(empty)} does not stop the bench"; }
+    assert_eq 'complete null' \
+        "$(jq -r '.primary | "\(.status) \(.tokens.total)"' "$suite_root/bench-eta-$case_number/eta/rep-1/bench-result.json")" \
+        "usage ${usage:-(empty)} reads as no token count"
+done
+
+# Runs the score cannot read, or that are not this fixture's, say so.
+new_odd() { case_number=$((case_number + 1)); odd="$suite_root/fixtures/odd-$case_number"; cp -R -p -- "$fixture" "$odd"; }
+new_odd
+printf '{"alpha r01"' >"$odd/runs/$scored_run/handles.json"
+assert_eq 'complete unreadable null' "$(score_fixture "$odd" --json 2>"$suite_root/err" \
+    | jq -r '.reviewers[] | select(.name == "gamma") | "\(.primary_status) \(.cross_review_status) \(.cross_review)"')" \
+    'a cross-review without a readable handle map is unreadable, not one that judged nothing'
+assert_file_contains "$suite_root/err" 'handle map' 'and the warning names the map'
+printf '{"kind"' >"$odd/runs/$scored_run/bench.json"
+score_fixture "$odd" >/dev/null 2>"$suite_root/err"
+assert_file_contains "$suite_root/err" 'cannot be read' 'a damaged bench summary is left out with a warning'
+for foreign in '.head_sha = "2222222222222222222222222222222222222222"' '.golden_runs.alpha = "20200101-000000-UTC"'; do
+    new_odd
+    jq "$foreign" "$fixture/runs/$scored_run/bench.json" >"$odd/runs/$scored_run/bench.json"
+    assert_eq 0 "$(score_fixture "$odd" --json 2>"$suite_root/err" | jq '[.reviewers[] | select(.name == "gamma")] | length')" \
+        "a bench with ${foreign%% =*} of another fixture is not scored"
+    assert_file_contains "$suite_root/err" 'another fixture' 'and the warning says why'
+done
+new_odd
+cp -R -p -- "$odd/runs/$scored_run" "$odd/runs/copy"
+expect_judge_refusal 'two runs the ledger cannot tell apart are refused' 'cannot tell their records apart' bench-score "$odd"
+new_odd
+same_minute="${scored_run:0:13}$(printf '%02d' $(( (10#${scored_run:13:2} + 1) % 60 )))${scored_run:15}"
+cp -R -p -- "$odd/runs/$scored_run" "$odd/runs/$same_minute"
+jq --arg timestamp "$same_minute" '.timestamp = $timestamp' "$fixture/runs/$scored_run/bench.json" >"$odd/runs/$same_minute/bench.json"
+score_fixture "$odd" >"$suite_root/score-odd.txt" 2>/dev/null
+assert_eq 2 "$(grep -Eo '^gamma [0-9]{4}-[0-9]{6}/rep-1' "$suite_root/score-odd.txt" | sort -u | wc -l | tr -d ' ')" \
+    'two runs of one minute are told apart by the seconds'
+
+# The reviews directory is recognised however the path to it is written.
+ln -s "$reviews" "$suite_root/reviews-link"
+for path in "$suite_root/./reviews/fixture" "$suite_root/reviews-link/fixture" "$suite_root/fixtures/../reviews/new/fixture"; do
+    expect_judge_refusal "${path#"$suite_root/"} is refused as inside the reviews directory" 'prune' bench-fixture "$path" --from "$run_dir"
+done
+assert_file_not_exists "$reviews/new" 'and no empty directory is left there'
+
+# A source that lost a report numbers its records differently from its reviews.
+lossy="$suite_root/lossy"
+cp -R -p -- "$run_dir" "$lossy"
+mv -- "$(find "$lossy" -maxdepth 1 -name '*-alpha.md' ! -name '*-cross-*')" "$suite_root/lost-report.md"
+expect_judge_refusal 'a source without a primary review its cross-reviews were given is refused' 'cannot be told apart' \
+    bench-fixture "$suite_root/fixtures/lossy" --from "$lossy"
+
+# Reviewers that together outgrow one command-line argument still build a fixture.
+long="$suite_root/long"
+cp -R -p -- "$run_dir" "$long"
+long_manifest=$(find "$long" -name '*-manifest.json')
+jq '.reviewer_labels = {alpha: ("a" * 80000), beta: ("b" * 80000)}' "$long_manifest" >"$long_manifest.tmp" && mv -- "$long_manifest.tmp" "$long_manifest"
+"$repo_root/bin/review-pr" --config "$config" bench-fixture "$suite_root/fixtures/long/" --from "$long" >/dev/null 2>"$suite_root/err" \
+    || { cat "$suite_root/err" >&2; fail 'reviewers larger together than one argument build a fixture'; }
+assert_eq '80000 80000' "$(jq -r '[.golden[].label | length | tostring] | join(" ")' "$suite_root/fixtures/long/fixture.json")" \
+    'reviewers larger together than one argument build a fixture'
+assert_eq '' "$(find "$suite_root/fixtures/long" -name '.*.ndjson')" 'without the working files'
+
 # Refusals.
 expect_refusal() {
     local description=$1 pattern=$2 status
@@ -469,11 +792,13 @@ expect_refusal() {
 }
 expect_refusal 'bench needs a candidate' '--agent' bench "$fixture"
 expect_refusal 'a golden reviewer is not its own candidate' 'golden reviewer' bench "$fixture" --agent alpha --dry-run
+expect_refusal 'nor when --golden leaves it out' 'golden reviewer' bench "$fixture" --agent alpha --golden beta --dry-run
 expect_refusal 'an unconfigured agent is refused' 'not configured' bench "$fixture" --agent delta --dry-run
 expect_refusal 'an unknown golden reviewer is refused' 'no golden reviewer' bench "$fixture" --agent gamma --golden zeta --dry-run
 expect_refusal 'existing output is never overwritten' 'overwrite' bench "$fixture" --agent gamma --output "$suite_root/bench-1"
 expect_refusal 'bench takes no final phase' 'primary, cross, or all' bench "$fixture" --agent gamma --phase final
 expect_refusal '--repeat belongs to bench' 'only valid for the bench' stats --repeat 2
+expect_refusal '--repeat 1 is refused outside bench too' 'only valid for the bench' stats --repeat 1
 expect_refusal '--from belongs to bench-fixture' 'only valid for the bench-fixture' bench "$fixture" --agent gamma --from "$run_dir"
 missing_head="$suite_root/fixtures/missing-head"
 cp -R -p -- "$fixture" "$missing_head"

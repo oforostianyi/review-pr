@@ -265,11 +265,16 @@ BENCH_JUDGE_MODE=false
 BENCH_SCORE_MODE=false
 BENCH_PHASE=all
 BENCH_REPEAT=1
+BENCH_REPEAT_GIVEN=false
 BENCH_DRY_RUN=false
 BENCH_FIXTURE_DIR=""
 BENCH_FIXTURE_STAGING=""
 BENCH_GOLDEN_SELECTION=""
 BENCH_PHASE_RESULT=null
+BENCH_SALVAGE_LOSSES='[]'
+BENCH_GOLD_FILE=""
+BENCH_LEDGER_SNAPSHOT=""
+BENCH_LOCK_DIR=""
 BENCH_SOURCE_SUMMARY=""
 BENCH_SOURCE_MERGE_BASE=""
 declare -a BENCH_SOURCES=()
@@ -2418,6 +2423,7 @@ cleanup() {
     fi
 
     release_repo_lock
+    bench_release_fixture
 
     exit "$exit_status"
 }
@@ -2502,6 +2508,32 @@ release_repo_lock() {
         rmdir -- "$LOCK_DIR" 2>/dev/null || true
     fi
     LOCK_ACQUIRED=false
+}
+
+# The judges of one fixture take turns: the lock of the checkout does not keep
+# apart two that review in different checkouts.
+bench_take_fixture() {
+    local lock="${BENCH_FIXTURE_DIR}/.judge.lock" owner_pid=""
+
+    if ! mkdir -- "$lock" 2>/dev/null; then
+        [[ -d "$lock" && ! -L "$lock" ]] || die "Cannot lock the bench fixture: ${lock}"
+        [[ ! -f "${lock}/pid" ]] || IFS= read -r owner_pid <"${lock}/pid" || true
+        if [[ "$owner_pid" =~ ^[1-9][0-9]*$ ]] && kill -0 "$owner_pid" 2>/dev/null; then
+            die "Another bench-judge (PID ${owner_pid}) is working on ${BENCH_FIXTURE_DIR}"
+        fi
+        rm -f -- "${lock}/pid"
+        rmdir -- "$lock" 2>/dev/null || die "Could not clear the stale bench fixture lock: ${lock}"
+        mkdir -- "$lock" 2>/dev/null || die "Another bench-judge took ${BENCH_FIXTURE_DIR} meanwhile"
+    fi
+    BENCH_LOCK_DIR=$lock
+    printf '%s\n' "$$" >"${lock}/pid"
+}
+
+bench_release_fixture() {
+    [[ -n "$BENCH_LOCK_DIR" ]] || return 0
+    rm -f -- "${BENCH_LOCK_DIR}/pid"
+    rmdir -- "$BENCH_LOCK_DIR" 2>/dev/null || true
+    BENCH_LOCK_DIR=""
 }
 
 acquire_repo_lock() {
@@ -3755,7 +3787,11 @@ prepare_pr_display_metadata() {
     else
         PR_AUTHOR_DISPLAY="Unknown"
     fi
+    set_report_header
+}
 
+# The PR table every report starts with, from the display metadata.
+set_report_header() {
     FINAL_HEADER_TITLE="# Code Review: [PR #${PR_NUMBER}](${PR_URL}) — ${PR_TITLE}"
     FINAL_HEADER_TABLE_HEADER='| Field | Value |'
     FINAL_HEADER_TABLE_SEPARATOR='| --- | --- |'
@@ -8236,6 +8272,14 @@ record_salvage_losses() {
     (( ${#parts[@]} > 0 )) || return 0
 
     log "Kept the ${label} output from ${agent:-the synthesizer}${reason:+ after ${reason}} and dropped $(printf '%s; ' "${parts[@]}" | sed 's/; $//')"
+    # A bench has no manifest: its result object carries the losses.
+    if [[ "$BENCH_MODE" == true ]]; then
+        BENCH_SALVAGE_LOSSES=$(jq -c --argjson unreadable "$NDJSON_SALVAGE_UNPARSEABLE_LINES" \
+            --argjson dropped "$(json_string_array "${NDJSON_SALVAGE_DROPPED_IDS[@]}")" \
+            --argjson missing "$NDJSON_SALVAGE_MISSING_REFS" \
+            '. + [{unparseable_lines: $unreadable, dropped_findings: $dropped, unanswered_refs: $missing}]' <<<"$BENCH_SALVAGE_LOSSES")
+        return 0
+    fi
     [[ -n "${MANIFEST_FILE:-}" && -s "${MANIFEST_FILE:-}" ]] || return 0
     atomic_manifest_update \
         '.salvage_losses = ((.salvage_losses // []) + [{
@@ -10510,6 +10554,8 @@ persist_usage_summary() {
     local source_file=$1
     local destination_file=$2
 
+    # A bench measures a reviewer that answered well without its usage.
+    [[ -s "$source_file" || "$BENCH_MODE" != true ]] || return 0
     [[ -s "$source_file" ]] || die "Usage summary was not produced: ${source_file}"
     assert_new_target "$destination_file"
     mv -- "$source_file" "$destination_file"
@@ -10651,6 +10697,8 @@ run_configured_command_in_worktree() {
         output_contract=$CROSS_FINDING_CONTRACT_MODE
     elif [[ "$phase" == "final synthesis" || "$phase" == "final findings repair" || "$phase" == "final findings continuation" || "$phase" == "final findings amendment" ]]; then
         output_contract=$FINAL_FINDING_CONTRACT_MODE
+    elif [[ "$phase" == "bench judge" ]]; then
+        output_contract=ndjson-v1
     fi
 
     if [[ "$CONTRACT_TEST_MODE" == true ]]; then
@@ -10969,6 +11017,9 @@ start_agent() {
         if [[ "$output_contract" == ndjson-v1 ]]; then
             output_contract_description='complete final-synthesis ndjson-v1 stream with explicit cross-review source_refs and no Markdown or prose'
         fi
+    elif [[ "$phase" == "bench judge" ]]; then
+        output_contract=ndjson-v1
+        output_contract_description='placements as newline-delimited JSON, one object per item, with no Markdown or prose'
     fi
 
     if [[ -n "$model" ]]; then
@@ -15420,7 +15471,38 @@ bench_source_manifest() {
     # A run still in progress may yet write the artifacts a fixture copies.
     jq -e '.status.pipeline == "complete" or .status.pipeline == "failed"' "$manifest" >/dev/null 2>&1 \
         || die "Bench source ${manifest} has not finished (pipeline $(jq -r '.status.pipeline // "unknown"' "$manifest")); build the fixture once it has"
+    ! bench_source_resuming "$manifest" \
+        || die "Bench source ${manifest} is being resumed now; build the fixture once it has finished"
     printf '%s\n' "$manifest"
+}
+
+# Whether a failed run is being resumed right now: its manifest says "failed"
+# until the resume completes, so only the run history tells.
+bench_source_resuming() {
+    local manifest=$1 history="${REVIEWS_ROOT}/run-history.jsonl" pid
+
+    while IFS= read -r pid; do
+        ! jq -nRe --argjson pid "$pid" --slurpfile manifest "$manifest" '[inputs | fromjson? | select(.pid == $pid)] | last
+            | .mode == "resume" and .run == $manifest[0].timestamp and .pr == $manifest[0].pr_number' \
+            <"$history" >/dev/null 2>&1 || return 0
+    done < <(running_review_pids "$history")
+    return 1
+}
+
+# A bench's handle map names its records by the source numbers of the fixture it
+# ran on; in a new fixture the same runs may be numbered otherwise. Rewrites them
+# to the new numbers; a record this fixture does not hold gets the source "?".
+bench_renumber_handles() {
+    local fixture_json=$1 bench_fixture_json=$2 handles=$3
+
+    (umask 077; jq --slurpfile new "$fixture_json" \
+        --slurpfile old <( [[ -f "$bench_fixture_json" ]] && jq -c . -- "$bench_fixture_json" 2>/dev/null || printf 'null\n' ) '
+        map_values(. as $record
+            | ([$old[0].sources[]? | select(.id == $record.source)][0]) as $from
+            | .source = (if $from == null then "?" else
+                ([$new[0].sources[] | select(.run == $from.run and .repetition == $from.repetition
+                                             and (.golden | any(. == $record.agent))) | .id][0] // "?") end))' "$handles" >"${handles}.new")
+    mv -- "${handles}.new" "$handles"
 }
 
 # Copies one artifact a source manifest declares into the fixture, privately.
@@ -15469,6 +15551,14 @@ bench_source_handles() {
                                              else .value.source_id end)),
                  value: .value})
         | from_entries' "${files[@]}" >"$output_file"
+    # A source that has lost a report since would number the rest differently,
+    # and its cross-reviews would point at other findings.
+    while IFS= read -r agent; do
+        [[ "$agent" =~ ^[A-Za-z0-9._-]+$ && -s "${directory}/${stem}-cross-${agent}-findings.json" ]] || continue
+        jq -e --slurpfile handles "$output_file" '(.input_refs // []) | all(.[]; $handles[0][.agent + " " + .source_id] != null)' \
+            "${directory}/${stem}-cross-${agent}-findings.json" >/dev/null 2>&1 \
+            || die "Bench source ${manifest} does not hold every primary review the cross-review of ${agent} was given; its findings cannot be told apart"
+    done < <(jq -r '.reviewers[]' "$manifest")
 }
 
 # Checks a bench repetition offered as a source and sets BENCH_SOURCE_SUMMARY to
@@ -15507,27 +15597,41 @@ build_bench_fixture() {
     local target=$1
     local spec source selection manifest directory stem timestamp agent index label model effort source_id source_kind
     local first_manifest='' first_directory='' first_stem='' first_merge_base='' merge_base final_findings final_target
-    local golden_json='[]' sources_json='[]' entry primary_entry cross_entry reviewed
+    local golden_lines sources_lines primary_entry cross_entry reviewed parent parent_made=false reviews=$REVIEWS_ROOT
     local -a agents=() survivors=()
-    declare -A golden_seen=()
+    declare -A golden_seen=() source_manifests=() bench_fixtures=()
 
     (( ${#BENCH_SOURCES[@]} > 0 )) || die 'bench-fixture needs at least one --from <run directory>'
     [[ "$target" == /* ]] || target="${REVIEW_PR_START_DIR}/${target}"
+    while [[ "$target" == */ && "$target" != / ]]; do target=${target%/}; done
     [[ ! -e "$target" && ! -L "$target" ]] || die "Refusing to overwrite an existing fixture: ${target}"
-    if [[ -n "$REVIEWS_ROOT" && ( "$target" == "$REVIEWS_ROOT" || "$target" == "${REVIEWS_ROOT%/}/"* ) ]]; then
+    [[ "/${target##*/}" != /.. && "/${target##*/}" != /. ]] || die "Not a name for a fixture: ${target}"
+    # Compared as the directories they really are, whatever links or dots the
+    # paths are written with.
+    parent=${target%/*}
+    [[ -d "$parent" ]] || parent_made=true
+    mkdir -p -- "${parent:-/}"
+    target="$(canonical_existing_path "${parent:-/}")/${target##*/}"
+    [[ -z "$REVIEWS_ROOT" || ! -d "$REVIEWS_ROOT" ]] || reviews=$(canonical_existing_path "$REVIEWS_ROOT")
+    if [[ -n "$reviews" && ( "$target" == "$reviews" || "$target" == "${reviews%/}/"* ) ]]; then
+        [[ "$parent_made" == false ]] || rmdir -- "$parent" 2>/dev/null || true
         die "Keep fixtures outside the reviews directory ${REVIEWS_ROOT}: review-pr prune compresses what lies there"
     fi
     require_command jq
     # Built aside and moved into place whole, so a source that fails a check
     # leaves no half-made fixture behind for the next attempt to refuse.
     final_target=$target
-    mkdir -p -- "${final_target%/*}"
     BENCH_FIXTURE_STAGING=$(mktemp -d "${final_target%/*}/.${final_target##*/}.partial.XXXXXX") \
         || die "Cannot create the fixture next to ${final_target}"
     target=$BENCH_FIXTURE_STAGING
     chmod 700 "$target"
     mkdir -m 700 -- "$target/golden" "$target/golden/primary" "$target/golden/cross" "$target/sources"
     WORK_DIR=$target REPORT_STEM=bench-fixture
+    # Collected in files, one object a line: many reviewers outgrow what a
+    # single command-line argument may hold.
+    golden_lines="$target/.golden.ndjson" sources_lines="$target/.sources.ndjson"
+    : >"$golden_lines"
+    : >"$sources_lines"
 
     for index in "${!BENCH_SOURCES[@]}"; do
         spec=${BENCH_SOURCES[$index]}
@@ -15586,6 +15690,9 @@ build_bench_fixture() {
             install -m 600 -- "$manifest" "$target/sources/${source_id}-${timestamp}-manifest.json"
             install -m 600 -- "${directory}/bench-result.json" "$target/sources/${source_id}-${timestamp}-bench-result.json"
             install -m 600 -- "${manifest%/*}/handles.json" "$target/sources/${source_id}-${timestamp}-handles.json"
+            # The fixture the bench ran on, or where its runs/ lies if it was moved.
+            bench_fixtures[$source_id]="$(jq -r '.fixture // ""' "$manifest")/fixture.json"
+            [[ -f "${bench_fixtures[$source_id]}" ]] || bench_fixtures[$source_id]="${manifest%/*}/../../fixture.json"
             survivors=()
             agent=$(jq -r '.agent' "${directory}/bench-result.json")
             if report_is_complete "${directory}/bench-${agent}.md" && report_is_complete "${directory}/bench-${agent}-findings.json"; then
@@ -15593,6 +15700,7 @@ build_bench_fixture() {
             fi
         else
             install -m 600 -- "$manifest" "$target/sources/${source_id}-${timestamp}-manifest.json"
+            source_manifests["$target/sources/${source_id}-${timestamp}-manifest.json"]=$manifest
             (umask 077; bench_source_handles "$manifest" "$directory" "$stem" "$target/sources/${source_id}-${timestamp}-handles.json")
             mapfile -t survivors < <(bench_source_survivors "$manifest" "$directory" "$stem")
         fi
@@ -15647,28 +15755,27 @@ build_bench_fixture() {
                     classifications: (reduce .findings[] as $f ({}; .[$f.classification] += 1))}' \
                     "$target/golden/cross/${agent}-findings.json")
             fi
-            entry=$(jq -nc --arg agent "$agent" --arg agent_label "$label" --arg model "$model" --arg effort "$effort" \
+            jq -nc --arg agent "$agent" --arg agent_label "$label" --arg model "$model" --arg effort "$effort" \
                 --arg run "$timestamp" --arg source "$source_id" --argjson primary "$primary_entry" --argjson cross "$cross_entry" '
                 def nullable: if . == "" then null else . end;
                 {agent: $agent, "label": $agent_label, model: ($model | nullable), effort: ($effort | nullable),
-                 source: $source, run: $run, primary: $primary, cross_review: $cross}')
-            golden_json=$(jq -c --argjson entry "$entry" '. + [$entry]' <<<"$golden_json")
+                 source: $source, run: $run, primary: $primary, cross_review: $cross}' >>"$golden_lines"
         done
-        sources_json=$(jq -c --slurpfile manifest "$manifest" --arg id "$source_id" --arg kind "$source_kind" \
+        jq -nc --slurpfile manifest "$manifest" --arg id "$source_id" --arg kind "$source_kind" \
             --arg file "sources/${source_id}-${timestamp}-manifest.json" \
             --arg handles "sources/${source_id}-${timestamp}-handles.json" --arg merge_base "$merge_base" \
             --arg repetition "${directory##*/}" \
-            --arg agents "${agents[*]}" '. + [{id: $id, kind: $kind, run: $manifest[0].timestamp, manifest: $file, handles: $handles,
+            --arg agents "${agents[*]}" '{id: $id, kind: $kind, run: $manifest[0].timestamp, manifest: $file, handles: $handles,
                 review_pr_version: $manifest[0].review_pr_version, base_sha: $manifest[0].base_sha,
                 merge_base_sha: $merge_base, golden: ($agents | split(" ") | map(select(. != "")))}
                 + (if $kind == "bench" then {fixture: $manifest[0].fixture, repetition: $repetition,
-                                             bench_golden: $manifest[0].golden} else {} end)]' <<<"$sources_json")
+                                             bench_golden: $manifest[0].golden} else {} end)' >>"$sources_lines"
     done
-    (( $(jq 'length' <<<"$golden_json") >= 1 )) || die 'The fixture has no golden reviewer'
+    [[ -s "$golden_lines" ]] || die 'The fixture has no golden reviewer'
 
     jq -n --slurpfile manifest "$first_manifest" --arg version "$REVIEW_PR_VERSION" \
         --arg created "$(review_pr_date '+%Y-%m-%dT%H:%M:%S%z')" --arg merge_base "$first_merge_base" \
-        --argjson golden "$golden_json" --argjson sources "$sources_json" '
+        --slurpfile golden "$golden_lines" --slurpfile sources "$sources_lines" '
         $manifest[0] as $m | {
             schema_version: 1, kind: "review-pr-bench-fixture", created_at: $created, review_pr_version: $version,
             repository_alias: $m.repository_alias, github_repository: $m.github_repository,
@@ -15685,6 +15792,11 @@ build_bench_fixture() {
                         changed_lines: "changed-lines.json"},
             golden: $golden, sources: $sources, gold: "gold.json"}' >"$target/fixture.json"
     chmod 600 "$target/fixture.json"
+    rm -f -- "$golden_lines" "$sources_lines"
+    for source_id in "${!bench_fixtures[@]}"; do
+        bench_renumber_handles "$target/fixture.json" "${bench_fixtures[$source_id]}" \
+            "$target/$(jq -r --arg id "$source_id" '.sources[] | select(.id == $id) | .handles' "$target/fixture.json")"
+    done
 
     # The gold list starts as the confirmed findings of the first run's final
     # synthesis, each with the primary records of that run it came from. A record
@@ -15711,6 +15823,12 @@ build_bench_fixture() {
                 findings: []}' >"$target/gold.json"
     fi
     chmod 600 "$target/gold.json"
+    # A run resumed while its artifacts were being copied may have changed them.
+    for source in "${!source_manifests[@]}"; do
+        manifest=${source_manifests[$source]}
+        cmp -s -- "$manifest" "$source" && ! bench_source_resuming "$manifest" \
+            || die "Bench source ${manifest} changed while the fixture was being built; build it again once the run has finished"
+    done
     [[ ! -e "$final_target" && ! -L "$final_target" ]] || die "Refusing to overwrite an existing fixture: ${final_target}"
     mv -- "$target" "$final_target"
     # Another build that took the same path between the check and the move would
@@ -15775,6 +15893,8 @@ load_bench_fixture() {
     ' "$manifest")"
     [[ "$PR_NUMBER" =~ ^[1-9][0-9]*$ && "$HEAD_SHA" =~ ^[0-9a-f]{40}$ && "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] \
         || die "Bench fixture has an invalid pull request, head or base: ${manifest}"
+    PR_URL="https://github.com/${GITHUB_REPOSITORY}/pull/${PR_NUMBER}"
+    set_report_header
     PRIMARY_FINDING_CONTRACT_MODE=ndjson-v1
     CROSS_FINDING_CONTRACT_MODE=ndjson-v1
     CROSS_COMPARISON_MODE=none
@@ -15817,15 +15937,17 @@ load_bench_fixture() {
 
 # The figures one bench phase produced, for bench-result.json.
 bench_phase_result() {
-    local phase=$1 status=$2 seconds=$3 findings=$4 usage_file=$5 prompt=$6 diagnostics=${7:-[]}
+    local phase=$1 status=$2 seconds=$3 findings=$4 usage_file=$5 prompt=$6 diagnostics=${7:-[]} salvage=${8:-[]}
 
     # A file that is missing or does not parse -- a runner may leave a truncated
     # usage summary after a valid review -- reads as absent, never as a reason to
     # stop the bench.
     jq -n --arg phase "$phase" --arg status "$status" --argjson seconds "${seconds:-null}" \
         --arg findings "$findings" --arg usage "$usage_file" --arg prompt "$prompt" --argjson diagnostics "$diagnostics" \
+        --argjson salvage "$salvage" \
         --slurpfile findings_json <( [[ -s "$findings" ]] && jq -c . -- "$findings" 2>/dev/null || printf 'null\n' ) \
-        --slurpfile usage_json <( [[ -s "$usage_file" ]] && jq -c . -- "$usage_file" 2>/dev/null || printf 'null\n' ) '
+        --slurpfile usage_json <( [[ -s "$usage_file" ]] && jq -c 'objects' -- "$usage_file" 2>/dev/null || printf 'null\n' ) '
+        def count: if type == "number" then . else null end;
         def base: if . == "" then null else split("/") | last end;
         ($findings_json[0]) as $f | ($usage_json[0]) as $u |
         # A cross-review must answer every supplied record; a salvaged one may
@@ -15838,15 +15960,15 @@ bench_phase_result() {
          else null end) as $coverage |
         {phase: $phase,
          status: (if $status == "complete" and $coverage and $coverage.answered < $coverage.expected then "partial" else $status end),
-         seconds: $seconds, coverage: $coverage, diagnostics: $diagnostics,
+         seconds: $seconds, coverage: $coverage, diagnostics: $diagnostics, salvage: $salvage,
          prompt: ($prompt | base), findings: (if $f then ($findings | base) else null end),
          usage: (if $u then ($usage | base) else null end),
          finding_count: (if $f then ($f.findings | length) else null end),
          severities: (if $f then reduce $f.findings[] as $x ({}; .[$x.severity // "none"] += 1) else null end),
          classifications: (if $f and $phase == "cross-review" then reduce $f.findings[] as $x ({}; .[$x.classification] += 1) else null end),
          model: ($u.model // null), effort: ($u.reasoning_effort // $u.effort // null),
-         tokens: (if $u then {total: $u.reported_total_tokens, input: $u.input_tokens, output: $u.output_tokens,
-                              cache_read: $u.cache_read_tokens, cache_write: $u.cache_write_tokens} else null end)}'
+         tokens: (if $u then {total: ($u.reported_total_tokens | count), input: ($u.input_tokens | count), output: ($u.output_tokens | count),
+                              cache_read: ($u.cache_read_tokens | count), cache_write: ($u.cache_write_tokens | count)} else null end)}'
 }
 
 # Runs one phase of one repetition in this shell -- never in a $(...), where the
@@ -15866,12 +15988,14 @@ bench_run_phase() {
     FINAL_OUTPUTS[$agent]=$output
     USAGE_OUTPUTS[$agent]=$usage_file
     ERROR_LOGS[$agent]="${WORK_DIR}/${REPORT_STEM}-${key}-${agent}-error.log"
+    BENCH_SALVAGE_LOSSES='[]'
     started=$EPOCHSECONDS
     run_review_phase "$phase" "$agent" || status=failed
-    # What the phase left beside its artifacts: failed attempts, repairs and a
-    # salvage, by file name, so a result that needed them says so.
+    # What the phase left beside its artifacts: failed attempts and repairs, by
+    # file name, and what a salvage dropped, so a result that needed them says so.
     BENCH_PHASE_RESULT=$(bench_phase_result "$phase" "$status" "$(( EPOCHSECONDS - started ))" "$findings" "$usage_file" "$prompt" \
-        "$(find -P "$WORK_DIR" -maxdepth 1 -type f -name "${REPORT_STEM}-${key}-${agent}-error*" -exec basename {} \; | LC_ALL=C sort | jq -R . | jq -sc .)")
+        "$(find -P "$WORK_DIR" -maxdepth 1 -type f -name "${REPORT_STEM}-${key}-${agent}-error*" -exec basename {} \; | LC_ALL=C sort | jq -R . | jq -sc .)" \
+        "$BENCH_SALVAGE_LOSSES")
 }
 
 # One repetition: the candidate's primary review, then its cross-review of the
@@ -15958,7 +16082,7 @@ bench_take_checkout() {
 }
 
 run_bench() {
-    local fixture=$1 agent repetition root timestamp failures=0 golden handles_file
+    local fixture=$1 agent repetition root timestamp failures=0 handles_file
     local -a results=()
 
     load_bench_fixture "$fixture"
@@ -15967,10 +16091,9 @@ run_bench() {
         [[ "$agent" =~ ^[A-Za-z0-9._-]+$ ]] || die "Invalid bench agent: ${agent}"
         jq -e --arg agent "$agent" '.agents | has($agent)' "$CONFIG_FILE" >/dev/null 2>&1 \
             || die "Bench agent is not configured: ${agent}"
-        for golden in "${BENCH_GOLDEN_AGENTS[@]}"; do
-            [[ "$agent" != "$golden" ]] \
-                || die "Agent ${agent} is a golden reviewer in this fixture; configure the model under another agent key"
-        done
+        # Against every golden reviewer, not only those --golden selected.
+        jq -e --arg agent "$agent" 'all(.golden[]; .agent != $agent)' "${BENCH_FIXTURE_DIR}/fixture.json" >/dev/null \
+            || die "Agent ${agent} is a golden reviewer in this fixture; configure the model under another agent key"
     done
     REVIEW_AGENTS=("${CONTRACT_TEST_AGENTS[@]}")
     validate_configuration contract-test
@@ -16005,7 +16128,8 @@ run_bench() {
     (umask 077; jq --argjson sources "$(jq -c '[.golden[] | {(.agent): .source}] | add // {}' "${BENCH_FIXTURE_DIR}/fixture.json")" '
         to_entries | map((.key | split(" ")) as $key | {key: ($key[0] + " " + .value),
             value: {agent: $key[0], source_id: ($key[1:] | join(" ")), source: ($sources[$key[0]] // null)}}) | from_entries' \
-        "$handles_file" >"${root}/handles.json")
+        "$handles_file" >"${root}/handles.json.tmp")
+    mv -- "${root}/handles.json.tmp" "${root}/handles.json"
     log "review-pr version ${REVIEW_PR_VERSION}"
     log "Bench of ${GITHUB_REPOSITORY} PR #${PR_NUMBER} at ${HEAD_SHA:0:12} on ${BASE_SHA:0:12} against golden reviewers: ${BENCH_GOLDEN_AGENTS[*]}"
 
@@ -16040,10 +16164,12 @@ run_bench() {
         {schema_version: 1, kind: "review-pr-bench-run", review_pr_version: $version, timestamp: $timestamp,
          fixture: $fixture, github_repository: $manifest[0].github_repository, pr_number: $manifest[0].pr_number,
          head_sha: $manifest[0].head_sha, base_sha: $manifest[0].base_sha, merge_base_sha: ($manifest[0].merge_base_sha // null),
-         golden: $golden, phase: $phase, dry_run: $dry_run,
+         golden: $golden, golden_runs: ([$manifest[0].golden[] | select(.agent as $a | $golden | any(. == $a)) | {(.agent): .run}] | add),
+         phase: $phase, dry_run: $dry_run,
          handles: "handles.json", gold: ($fixture + "/" + $manifest[0].gold),
-         results: [.[] | . + {directory: "\(.agent)/rep-\(.repetition)"}]}' "${results[@]}" >"${root}/bench.json"
-    chmod 600 "${root}/bench.json" "${root}/handles.json"
+         results: [.[] | . + {directory: "\(.agent)/rep-\(.repetition)"}]}' "${results[@]}" >"${root}/bench.json.tmp"
+    chmod 600 "${root}/bench.json.tmp" "${root}/handles.json"
+    mv -- "${root}/bench.json.tmp" "${root}/bench.json"
     printf '%s\n' "${root}/bench.json"
     (( failures == 0 )) || die "${failures} bench repetition(s) failed or left golden records unanswered; see ${root}"
 }
@@ -16065,77 +16191,155 @@ run_bench() {
 # record "<run>/<agent>/rep-<n> <source_id>", unless that repetition became a
 # golden source itself, whose records then go by their golden key.
 
+# Reads the gold list into BENCH_GOLD_FILE, the one copy a command works with, so
+# an edit made meanwhile cannot give two steps two lists. A person edits it by
+# hand, so a list whose figures would contradict each other is refused.
+bench_load_gold() {
+    local gold="${BENCH_FIXTURE_DIR}/gold.json" problem
+
+    [[ -f "$gold" && ! -L "$gold" ]] || die "Bench fixture has no gold list: ${gold}"
+    new_temp_file 'bench-gold'; BENCH_GOLD_FILE=$NEW_TEMP_FILE
+    cat -- "$gold" >"$BENCH_GOLD_FILE"
+    problem=$(jq -r -s '
+        def text: type == "string" and length > 0;
+        if length != 1 or (.[0] | type) != "object" or (.[0].findings | type) != "array" then "it must be one JSON object with a findings array"
+        elif any(.[0].findings[]; type != "object" or (.id | text | not)) then "every finding needs an id"
+        else .[0].findings as $findings
+            | ([$findings | group_by(.id)[] | select(length > 1) | .[0].id]) as $repeated
+            | ([$findings[] | select(.severity as $s | ["P0", "P1", "P2", "P3"] | any(. == $s) | not) | .id]) as $unranked
+            | ([$findings[] | select((.found_by // []) | (type != "array") or any(.[]; type != "object"
+                   or (((.key | text) or ((.source | text) and (.agent | text) and (.source_id | text))) | not))) | .id]) as $unfound
+            | if ($repeated | length) > 0 then "repeated id " + ($repeated | join(", "))
+              elif ($unranked | length) > 0 then "the severity must be P0, P1, P2 or P3 in " + ($unranked | join(", "))
+              elif ($unfound | length) > 0 then "each found_by entry needs a key, or a source, agent and source_id, in " + ($unfound | join(", "))
+              else "" end
+        end' "$BENCH_GOLD_FILE" 2>/dev/null) || problem='it does not parse as JSON'
+    [[ -z "$problem" ]] || die "The gold list is not valid: ${gold}: ${problem}; fix it first, nothing was changed"
+}
+
 # Prints the ledger with its seeded entries merged in. What the gold list says
 # wins, since a person curated it; then what is already in the ledger; the final
-# synthesis of the first source fills in only what nothing else decided.
+# synthesis of the first source fills in only what nothing else decided. The
+# gold list's own entries are worked out again each time, never taken from the
+# ledger, so a corrected found_by takes effect; an entry that names only findings
+# no longer in the gold list is dropped, so its record is judged again. A ledger
+# that does not parse is refused rather than read as empty: a person edits it by
+# hand, and bench-judge would write over it.
 bench_ledger_json() {
-    local ledger="${BENCH_FIXTURE_DIR}/ledger.json" final handles
+    local ledger="${BENCH_FIXTURE_DIR}/ledger.json" final handles snapshot
 
+    # One copy is checked and used, whatever an editor does to the file meanwhile.
+    new_temp_file 'bench-ledger-snapshot'; snapshot=$NEW_TEMP_FILE
+    BENCH_LEDGER_SNAPSHOT=$snapshot
+    if [[ -e "$ledger" ]]; then
+        cat -- "$ledger" >"$snapshot"
+        jq -e -s 'length == 1 and (.[0] | type == "object" and (.entries | type) == "object"
+            and all(.entries[]; type == "object"
+                and (.verdict as $v | ["gold", "true", "false", "uncertain"] | any(. == $v))
+                and (.verdict != "gold" or (.gold | type) == "array")))' "$snapshot" >/dev/null 2>&1 \
+            || die "The ledger is not valid: ${ledger}. It must be JSON whose entries each have the verdict \"gold\" (with a gold array), \"true\", \"false\" or \"uncertain\"; fix it first, nothing was changed"
+    else
+        printf '{}\n' >"$snapshot"
+    fi
     final=$(find -P "${BENCH_FIXTURE_DIR}/sources" -maxdepth 1 -type f -name 's1-*-final-findings.json' | LC_ALL=C sort | head -n 1)
     handles=$(find -P "${BENCH_FIXTURE_DIR}/sources" -maxdepth 1 -type f -name 's1-*-handles.json' | LC_ALL=C sort | head -n 1)
-    jq -n --slurpfile gold "${BENCH_FIXTURE_DIR}/gold.json" \
-        --slurpfile old <( [[ -s "$ledger" ]] && jq -c . -- "$ledger" 2>/dev/null || printf '{}\n' ) \
+    jq -n --slurpfile gold "$BENCH_GOLD_FILE" --slurpfile old "$snapshot" \
         --slurpfile final <( [[ -n "$final" ]] && jq -c . -- "$final" 2>/dev/null || printf 'null\n' ) \
         --slurpfile handles <( [[ -n "$handles" ]] && jq -c . -- "$handles" 2>/dev/null || printf '{}\n' ) '
-        (reduce ($gold[0].findings // [])[] as $g ({};
-            reduce ($g.found_by // [])[] as $r (.;
-                ($r.source + " " + $r.agent + " " + $r.source_id) as $key
-                | .[$key] = {verdict: "gold", gold: (((.[$key].gold // []) + [$g.id]) | unique), by: "gold", reviewed: true}))) as $from_gold
+        # A candidate record is named by its ledger key, or by its repetition as
+        # the source; a golden one by source, agent and id.
+        def record_key: if (.key | type) == "string" then .key
+            elif (.source | contains("/")) then .source + " " + .source_id
+            else .source + " " + .agent + " " + .source_id end;
+        (reduce $gold[0].findings[] as $g ({};
+            reduce (($g.found_by // [])[] | record_key) as $key (.;
+                .[$key] = {verdict: "gold", gold: (((.[$key].gold // []) + [$g.id]) | unique), by: "gold", reviewed: true}))) as $from_gold
+        # A record the synthesis split is uncertain if any part of it is, and is
+        # left to the judge if any part was confirmed, in whatever order they come.
         | (if $final[0] == null then {} else
-            reduce ($final[0].findings[] | select(.classification == "REJECTED" or .classification == "UNCERTAIN")) as $f ({};
-                reduce ($f.primary_refs // [])[] as $ref (.;
-                    ($handles[0][$ref.agent + " " + $ref.source_id] // {agent: $ref.agent, source_id: $ref.source_id}) as $record
-                    | ("s1 " + $record.agent + " " + $record.source_id) as $key
-                    | if .[$key] then . else
-                        .[$key] = {verdict: (if $f.classification == "REJECTED" then "false" else "uncertain" end),
-                                   gold: [], by: "final", reviewed: false, note: $f.title} end))
+            [$final[0].findings[] as $f | ($f.primary_refs // [])[] as $ref
+             | ($handles[0][$ref.agent + " " + $ref.source_id] // {agent: $ref.agent, source_id: $ref.source_id}) as $record
+             | {key: ("s1 " + $record.agent + " " + $record.source_id), classification: $f.classification, title: $f.title}]
+            | group_by(.key)
+            | map(select(any(.[]; .classification == "CONFIRMED") | not)
+                | ([.[] | select(.classification == "UNCERTAIN")][0] // .[0])
+                | {key, value: {verdict: (if .classification == "REJECTED" then "false" else "uncertain" end),
+                                gold: [], by: "final", reviewed: false, note: .title}})
+            | from_entries
            end) as $from_final
+        | [$gold[0].findings[].id] as $gold_ids
+        | (($old[0].entries // {})
+            | with_entries(select((.value.by == "gold" and .value.verdict == "gold") | not))
+            | map_values(if .verdict == "gold" then .gold |= map(select(. as $id | $gold_ids | any(. == $id))) else . end)
+            | with_entries(select(.value.verdict != "gold" or (.value.gold | length) > 0))) as $kept
         | {schema_version: 1, kind: "review-pr-bench-ledger",
-           entries: ($from_final + ($old[0].entries // {}) + $from_gold)}'
+           entries: ($from_final + $kept + $from_gold)}'
 }
 
 # Prints, as one JSON array, every reviewer bench-score compares and bench-judge
-# reads: each golden reviewer that came from a run, and each repetition of every
-# bench that was not a dry run. A golden reviewer that came from a bench is that
+# reads: each golden reviewer, and each repetition of every bench that was not a
+# dry run. A golden reviewer that came from a bench kept in this fixture is that
 # bench's repetition, listed once, with its golden key prefix.
 bench_reviewer_sets() {
-    local summary
+    local summary repeated
     local -a rep_json=()
     local -a summaries=()
 
     mapfile -t summaries < <(find -P "${BENCH_FIXTURE_DIR}/runs" -mindepth 2 -maxdepth 2 -type f -name bench.json 2>/dev/null | LC_ALL=C sort)
     for summary in "${summaries[@]}"; do
+        if ! jq -e 'type == "object"' "$summary" >/dev/null 2>&1; then
+            log "WARNING: ${summary} cannot be read; its repetitions are left out"
+            continue
+        fi
         jq -e '.kind == "review-pr-bench-run" and .dry_run == false' "$summary" >/dev/null 2>&1 || continue
+        # Its findings mean something only against the change, and the golden
+        # reviews, it was given; an older summary does not name their runs.
+        if ! jq -e --slurpfile fixture "${BENCH_FIXTURE_DIR}/fixture.json" '$fixture[0] as $fx
+                | .github_repository == $fx.github_repository and .pr_number == $fx.pr_number and .head_sha == $fx.head_sha
+                  and ((.golden_runs // {}) | to_entries | all(.[]; . as $g | any($fx.golden[]; .agent == $g.key and .run == $g.value)))' \
+                "$summary" >/dev/null 2>&1; then
+            log "WARNING: ${summary} is a bench of another fixture; its repetitions are left out"
+            continue
+        fi
         rep_json+=("$summary")
     done
+    # The ledger names a candidate record by run time, agent and repetition.
+    if (( ${#rep_json[@]} > 1 )); then
+        repeated=$(jq -r '. as $b | $b.results[] | "\($b.timestamp)/\(.agent)/rep-\(.repetition)"' "${rep_json[@]}" | LC_ALL=C sort | uniq -d | head -n 1)
+        [[ -z "$repeated" ]] || die "Two runs in ${BENCH_FIXTURE_DIR}/runs are both ${repeated}, so the ledger cannot tell their records apart; move one of them out"
+    fi
     jq -n --slurpfile fixture "${BENCH_FIXTURE_DIR}/fixture.json" --arg dir "$BENCH_FIXTURE_DIR" \
-        --argjson benches "$( (( ${#rep_json[@]} == 0 )) && printf '[]' || jq -s \
-            '[.[] | . as $b | $b.results[] | . + {run: $b.timestamp, golden_set: $b.golden}]' "${rep_json[@]}")" '
+        --slurpfile benches <( (( ${#rep_json[@]} == 0 )) || jq -n -c \
+            'inputs | (input_filename | split("/")[-2]) as $directory | . as $b | $b.results[]
+             | . + {run: $b.timestamp, directory: $directory, golden_set: $b.golden}' "${rep_json[@]}") '
+        def repetition_of($r): .run == $r.run and .repetition == ("rep-" + ($r.repetition | tostring)) and (.golden | any(. == $r.agent));
         $fixture[0] as $fx
         | ([$fx.sources[] | select(.kind == "bench")]) as $bench_sources
         | [ ($fx.golden[] | . as $g
-              | select(([$fx.sources[] | select(.id == $g.source)][0].kind // "run") != "bench")
+              | select([$bench_sources[] | select(.id == $g.source) | . as $source | $benches[] as $r | $source | select(repetition_of($r))] == [])
               | {name: .agent, "label": .label, model: .model, effort: .effort, kind: "golden", source: .source, run: .run,
                  prefix: (.source + " " + .agent),
                  primary: ($dir + "/" + .primary.findings),
                  cross: (if .cross_review then $dir + "/" + .cross_review.findings else null end),
                  handles: (if .cross_review then $dir + "/" + .cross_review.handles else null end),
                  handles_source: .source, primary_usage: ($dir + "/golden/primary/" + .agent + "-usage.json"),
-                 cross_usage: ($dir + "/golden/cross/" + .agent + "-usage.json"), seconds: null}),
+                 cross_usage: ($dir + "/golden/cross/" + .agent + "-usage.json"), seconds: null,
+                 primary_status: "complete", cross_status: (if .cross_review then "complete" else null end)}),
             ($benches[] | . as $r
               | ("rep-" + (.repetition | tostring)) as $rep
-              | ([$bench_sources[] | select(.run == $r.run and .repetition == $rep and (.golden | any(. == $r.agent)))][0]) as $alias
-              | ($dir + "/runs/" + .run + "/" + .agent + "/" + $rep) as $rd
+              | ([$bench_sources[] | select(repetition_of($r))][0]) as $alias
+              | ($dir + "/runs/" + .directory + "/" + .agent + "/" + $rep) as $rd
               | {name: .agent, "label": .label, model: .model, effort: .effort, kind: "bench",
                  source: (if $alias then $alias.id else null end), run: .run, repetition: $rep,
                  prefix: (if $alias then $alias.id + " " + .agent else .run + "/" + .agent + "/" + $rep end),
                  primary: (if .primary.status == "complete" then $rd + "/bench-" + .agent + "-findings.json" else null end),
                  cross: (if (.cross_review.status // "") == "complete" or (.cross_review.status // "") == "partial"
                          then $rd + "/bench-cross-" + .agent + "-findings.json" else null end),
-                 handles: ($dir + "/runs/" + .run + "/handles.json"), handles_source: null,
-                 golden_set: .golden_set,
+                 handles: ($dir + "/runs/" + .directory + "/handles.json"), handles_source: null,
+                 golden_set: .golden_set, repetition_directory: $rd,
+                 primary_status: (.primary.status // null), cross_status: (.cross_review.status // null),
                  seconds: (((.primary.seconds // 0) + (.cross_review.seconds // 0))),
-                 tokens: (((.primary.tokens.total // 0) + (.cross_review.tokens.total // 0)))}) ]'
+                 tokens: ([.primary.tokens.total, .cross_review.tokens.total | numbers] | if length == 0 then null else add end)}) ]'
 }
 
 # The primary records nobody has judged yet, one JSON object per line, for the
@@ -16185,11 +16389,32 @@ Return only newline-delimited JSON: one object per item, every item exactly once
 
 ===== BEGIN GOLD FINDINGS =====
 EOF
-    jq -c '.findings[] | {id, severity, title, claim, anchor}' "${BENCH_FIXTURE_DIR}/gold.json" >>"$prompt_file"
+    jq -c '.findings[] | {id, severity, title, claim, anchor}' "$BENCH_GOLD_FILE" >>"$prompt_file"
     printf '===== END GOLD FINDINGS =====\n\n===== BEGIN ITEMS =====\n' >>"$prompt_file"
     cat -- "$items_file" >>"$prompt_file"
     printf '===== END ITEMS =====\n' >>"$prompt_file"
     append_github_context_to_prompt "$prompt_file"
+}
+
+# Adds the judge's entries to the ledger as it is now. An edit saved between
+# reading it and replacing it starts the merge over.
+bench_publish_ledger() {
+    local entries_file=$1 ledger_file=$2 ledger="${BENCH_FIXTURE_DIR}/ledger.json" staged attempt
+
+    for attempt in 1 2 3 4 5; do
+        bench_ledger_json >"$ledger_file"
+        staged=$(mktemp "${BENCH_FIXTURE_DIR}/.ledger.json.tmp.XXXXXX") || die "Cannot write in ${BENCH_FIXTURE_DIR}"
+        TEMP_FILES+=("$staged")
+        jq --slurpfile new "$entries_file" '.entries = ($new[0] + .entries)' "$ledger_file" >"$staged"
+        if [[ -e "$ledger" ]] && ! cmp -s -- "$ledger" "$BENCH_LEDGER_SNAPSHOT"; then
+            log "The ledger changed while it was being merged (attempt ${attempt}); merging again"
+            rm -f -- "$staged"
+            continue
+        fi
+        mv -- "$staged" "$ledger"
+        return 0
+    done
+    die "The ledger ${ledger} keeps changing; nothing was written to it"
 }
 
 # Has one strong agent propose a ledger entry for every primary record nobody
@@ -16197,7 +16422,7 @@ EOF
 # the code at the fixture head, in the dedicated checkout, as a bench does.
 run_bench_judge() {
     local fixture=$1 judge root timestamp ledger_file sets_file items_file prompt output log_file usage_file usage_json
-    local status=0 answered count
+    local entries_file judged_gold status=0 answered count changed
 
     load_bench_fixture "$fixture"
     (( ${#CONTRACT_TEST_AGENTS[@]} == 1 )) || die 'bench-judge needs exactly one judge: --agent <name>'
@@ -16207,6 +16432,7 @@ run_bench_judge() {
     REVIEW_AGENTS=("$judge")
     validate_configuration contract-test
     bench_check_repository
+    [[ "$BENCH_DRY_RUN" == true ]] || bench_take_fixture
     bench_take_checkout
 
     timestamp=$(review_pr_date '+%Y%m%d-%H%M%S-%Z')
@@ -16217,6 +16443,7 @@ run_bench_judge() {
     WORK_DIR=$root REPORT_STEM=bench-judge REPORT_DIR=$root
     setup_scratch_dir
 
+    bench_load_gold
     new_temp_file 'bench-judge-ledger'; ledger_file=$NEW_TEMP_FILE
     bench_ledger_json >"$ledger_file"
     new_temp_file 'bench-judge-sets'; sets_file=$NEW_TEMP_FILE
@@ -16226,7 +16453,10 @@ run_bench_judge() {
     count=$(grep -c . "$items_file" || true)
     if (( count == 0 )); then
         log "Every primary record already has a ledger entry; nothing to judge"
-        install -m 600 -- "$ledger_file" "${BENCH_FIXTURE_DIR}/ledger.json"
+        # A ledger that is there is left alone: what was read may be older than
+        # what a person has just saved.
+        [[ "$BENCH_DRY_RUN" == true || -e "${BENCH_FIXTURE_DIR}/ledger.json" ]] \
+            || install -m 600 -- "$ledger_file" "${BENCH_FIXTURE_DIR}/ledger.json"
         rm -f -- "$items_file"
         rmdir -- "$root" 2>/dev/null || true
         return 0
@@ -16240,6 +16470,13 @@ run_bench_judge() {
         return 0
     fi
 
+    # The judge is one more paid call, held to the same minimums as a reviewer.
+    codex_agents_short_of_quota 'bench judge' "$judge"
+    claude_agents_short_of_quota 'bench judge' "$judge"
+    copilot_agents_short_of_quota 'bench judge' "$judge"
+    (( ${#CODEX_QUOTA_SKIPPED_AGENTS[@]} + ${#CLAUDE_QUOTA_SKIPPED_AGENTS[@]} + ${#COPILOT_QUOTA_SKIPPED_AGENTS[@]} == 0 )) \
+        || die "The judge ${judge} is short of its configured quota minimum; not starting it"
+
     output="${root}/raw.ndjson" log_file="${root}/stderr.log"
     usage_file="${root}/tokens.txt" usage_json="${root}/usage.json"
     start_agent "$judge" 'bench judge' "$prompt" "$output" "$log_file" "$usage_file" "$usage_json"
@@ -16249,10 +16486,11 @@ run_bench_judge() {
 
     # Lines that are not a valid placement of a listed item are left out; the
     # items they would have placed stay unjudged for the next run.
-    new_temp_file 'bench-judge-entries'
+    new_temp_file 'bench-judge-entries'; entries_file=$NEW_TEMP_FILE
     jq -R -c 'fromjson? | select(type == "object")' "$output" \
         | jq -s -c --slurpfile items <(jq -s 'map({(.key): true}) | add // {}' "$items_file") \
-            --argjson gold_ids "$(jq -c '[.findings[].id]' "${BENCH_FIXTURE_DIR}/gold.json")" --arg judge "$judge" '
+            --slurpfile gold_list "$BENCH_GOLD_FILE" --arg judge "$judge" '
+            [$gold_list[0].findings[].id] as $gold_ids |
             [ .[] | select((.key | type) == "string" and $items[0][.key] == true)
               | select(.verdict as $v | ["gold", "true", "false", "uncertain"] | any(. == $v))
               | select(.verdict != "gold" or ((.gold | type) == "array" and (.gold | length) > 0
@@ -16261,12 +16499,26 @@ run_bench_judge() {
                               severity: (if .verdict == "true" and (.severity as $s | ["P0", "P1", "P2", "P3"] | any(. == $s))
                                          then .severity else null end),
                               note: ((.note // "") | tostring | .[0:400]), by: ("judge:" + $judge), reviewed: false}} ]
-            | unique_by(.key) | from_entries' >"$NEW_TEMP_FILE"
-    answered=$(jq 'length' "$NEW_TEMP_FILE")
-    (umask 077; jq --slurpfile new "$NEW_TEMP_FILE" '.entries = ($new[0] + .entries)' "$ledger_file" \
-        >"${BENCH_FIXTURE_DIR}/ledger.json.tmp")
-    mv -- "${BENCH_FIXTURE_DIR}/ledger.json.tmp" "${BENCH_FIXTURE_DIR}/ledger.json"
-    log "The judge placed ${answered} of ${count} record(s); they are in ${BENCH_FIXTURE_DIR}/ledger.json as not reviewed"
+            | unique_by(.key) | from_entries' >"$entries_file"
+    answered=$(jq 'length' "$entries_file")
+    install -m 600 -- "$entries_file" "${root}/entries.json"
+    log "The judge placed ${answered} of ${count} record(s); its placements are kept in ${root}/entries.json"
+    # Both are read again: a person may have edited them while the judge worked.
+    # A match with a gold finding that has changed since is not taken over, as
+    # its id may now stand for another defect; that record is judged again.
+    judged_gold=$BENCH_GOLD_FILE
+    bench_load_gold
+    jq --slurpfile before "$judged_gold" --slurpfile now "$BENCH_GOLD_FILE" '
+        def defects: map({(.id): {title, claim, anchor}}) | add // {};
+        ($before[0].findings | defects) as $before | ($now[0].findings | defects) as $now
+        | with_entries(select(all(.value.gold[]; . as $id | $now[$id] != null and $now[$id] == $before[$id])))' \
+        "$entries_file" >"${entries_file}.kept"
+    mv -- "${entries_file}.kept" "$entries_file"
+    changed=$((answered - $(jq 'length' "$entries_file")))
+    (( changed == 0 )) || log "WARNING: the gold list changed while the judge worked; ${changed} match(es) with changed findings are left out"
+    answered=$((answered - changed))
+    bench_publish_ledger "$entries_file" "$ledger_file"
+    log "Added ${answered} record(s) to ${BENCH_FIXTURE_DIR}/ledger.json as not reviewed"
     (( answered == count )) || log "WARNING: $((count - answered)) record(s) stay unjudged; run bench-judge again to place them"
     printf '%s\n' "${BENCH_FIXTURE_DIR}/ledger.json"
 }
@@ -16274,16 +16526,30 @@ run_bench_judge() {
 # The figures of one reviewer, as JSON: what its primary review found and how its
 # cross-review judged the records it was given, both read against the ledger.
 bench_score_set() {
-    local set_json=$1 ledger_file=$2 primary cross handles
+    local set_json=$1 ledger_file=$2 primary cross handles directory usage failed_usage=null
 
     primary=$(jq -r '.primary // ""' <<<"$set_json")
     cross=$(jq -r '.cross // ""' <<<"$set_json")
     handles=$(jq -r '.handles // ""' <<<"$set_json")
-    jq -n --argjson set "$set_json" --slurpfile ledger "$ledger_file" \
-        --slurpfile gold "${BENCH_FIXTURE_DIR}/gold.json" --slurpfile fixture "${BENCH_FIXTURE_DIR}/fixture.json" \
+    # Without its handle map a cross-review cannot be read: unreadable, not a
+    # review that judged nothing this fixture holds.
+    if [[ -n "$handles" ]] && ! jq -e 'type == "object"' "$handles" >/dev/null 2>&1; then
+        [[ -z "$cross" ]] || log "WARNING: the handle map ${handles} cannot be read; the cross-review it belongs to is not scored"
+        cross=""
+    fi
+    # A failed attempt, or a repair that did not help, keeps its usage in a file
+    # of its own, which the usage of the successful attempt does not include.
+    directory=$(jq -r '.repetition_directory // ""' <<<"$set_json")
+    if [[ -n "$directory" ]]; then
+        failed_usage=$(for usage in "$directory"/bench-*-error*usage.json; do
+            [[ ! -f "$usage" ]] || jq -c '.reported_total_tokens | numbers' "$usage" 2>/dev/null || true
+        done | jq -s 'if length == 0 then null else add end')
+    fi
+    jq -n --argjson set "$set_json" --argjson failed_usage "$failed_usage" --slurpfile ledger "$ledger_file" \
+        --slurpfile gold "$BENCH_GOLD_FILE" --slurpfile fixture "${BENCH_FIXTURE_DIR}/fixture.json" \
         --slurpfile primary <( [[ -n "$primary" && -s "$primary" ]] && jq -c . -- "$primary" 2>/dev/null || printf 'null\n' ) \
         --slurpfile cross <( [[ -n "$cross" && -s "$cross" ]] && jq -c . -- "$cross" 2>/dev/null || printf 'null\n' ) \
-        --slurpfile handles <( [[ -n "$handles" && -s "$handles" ]] && jq -c . -- "$handles" 2>/dev/null || printf '{}\n' ) '
+        --slurpfile handles <( [[ -n "$cross" ]] && jq -c . -- "$handles" 2>/dev/null || printf '{}\n' ) '
         def rank: {"P0": 0, "P1": 1, "P2": 2, "P3": 3}[. // ""];
         def compare($actual; $expected):
             if $actual == null or $expected == null then "none"
@@ -16329,38 +16595,56 @@ bench_score_set() {
                 # of a reviewer that is not golden from that run is outside the
                 # fixture, so no judge will ever place it.
                 inside: ($key != null and ($golden_prefixes | any(. as $p | $key | startswith($p))))}]
-            | unique_by(.key) as $all_judged
+            # A record split into differently judged claims counts once, by its
+            # strongest part: what is confirmed reaches the final report.
+            | (group_by(.key) | map(. as $parts
+                | ([("CONFIRMED", "UNCERTAIN", "REJECTED") | select(. as $c | $parts | any(.classification == $c))][0]) as $strongest
+                | ([.[] | select(.classification == $strongest)] | min_by((.severity | rank) // 9))
+                  + {split: ([$parts[].classification] | unique | length > 1)})) as $all_judged
             | [$all_judged[] | select(.inside)] as $judged
             | {records: ($judged | length),
              "gold": tally($judged; "gold"), "false": tally($judged; "false"), "true": tally($judged; "true"),
              "uncertain": tally($judged; "uncertain"),
              unjudged: ([$judged[] | select(.entry == null)] | length),
              outside: ([$all_judged[] | select(.inside | not)] | length),
+             split: ([$judged[] | select(.split)] | length),
+             coverage: (if ($cross[0].input_refs | type) != "array" then null else
+                 ([$cross[0].input_refs[] | {agent, source_id}] | unique) as $given
+                 | ([$cross[0].findings[].source_refs[] | {agent, source_id}] | unique) as $answered
+                 | {expected: ($given | length), answered: ($given - ($given - $answered) | length)} end),
              severity: (reduce ($judged[] | select(.entry.verdict == "gold" and .classification == "CONFIRMED")
                                 | compare(.severity; gold_severity(.entry.gold))) as $c
                  ({exact: 0, over: 0, under: 0, none: 0}; .[$c] += 1))}
            end) as $cross_score
-        | ($set | {name, "label": .label, model, effort, kind, source, run, repetition, seconds, tokens})
+        # What a phase came to: a failed one has no figures, which must not read
+        # as a phase that was never asked for (null).
+        | def outcome($status; $findings): if ($status == "complete" or $status == "partial") and $findings == null then "unreadable" else $status end;
+          ($set | {name, "label": .label, model, effort, kind, source, run, repetition, seconds,
+                   tokens: ([.tokens, $failed_usage | numbers] | if length == 0 then null else add end), tokens_failed: $failed_usage,
+                   primary_status: outcome(.primary_status; $primary[0]), cross_review_status: outcome(.cross_status; $cross[0])})
           + {primary: $primary_score, cross_review: $cross_score}'
 }
 
 bench_score_report() {
-    local fixture=$1 ledger_file sets_file count index scores='[]' score
+    local fixture=$1 ledger_file sets_file scores_file count index
 
     load_bench_fixture "$fixture"
     WORK_DIR=$BENCH_FIXTURE_DIR REPORT_STEM=bench-score
     setup_scratch_dir
+    bench_load_gold
     new_temp_file 'bench-score-ledger'; ledger_file=$NEW_TEMP_FILE
     bench_ledger_json >"$ledger_file"
     new_temp_file 'bench-score-sets'; sets_file=$NEW_TEMP_FILE
     bench_reviewer_sets >"$sets_file"
+    # One reviewer per line in a file: a fixture with a hundred repetitions
+    # outgrows what a single command-line argument may hold.
+    new_temp_file 'bench-score-scores'; scores_file=$NEW_TEMP_FILE
     count=$(jq 'length' "$sets_file")
     for (( index = 0; index < count; index++ )); do
-        score=$(bench_score_set "$(jq -c --argjson i "$index" '.[$i]' "$sets_file")" "$ledger_file")
-        scores=$(jq -c --argjson score "$score" '. + [$score]' <<<"$scores")
+        bench_score_set "$(jq -c --argjson i "$index" '.[$i]' "$sets_file")" "$ledger_file" >>"$scores_file"
     done
     if [[ "$QUOTA_JSON" == true ]]; then
-        jq -n --argjson scores "$scores" --slurpfile gold "${BENCH_FIXTURE_DIR}/gold.json" --slurpfile ledger "$ledger_file" \
+        jq -n --slurpfile scores "$scores_file" --slurpfile gold "$BENCH_GOLD_FILE" --slurpfile ledger "$ledger_file" \
             --arg fixture "$BENCH_FIXTURE_DIR" '{schema_version: 1, fixture: $fixture,
               gold: {total: ($gold[0].findings | length), curated: ($gold[0].curated == true)},
               ledger: {entries: ($ledger[0].entries | length),
@@ -16368,42 +16652,54 @@ bench_score_report() {
               reviewers: $scores}'
         return 0
     fi
-    jq -r -n --argjson scores "$scores" --slurpfile gold "${BENCH_FIXTURE_DIR}/gold.json" --slurpfile ledger "$ledger_file" '
+    jq -r -n --slurpfile scores "$scores_file" --slurpfile gold "$BENCH_GOLD_FILE" --slurpfile ledger "$ledger_file" '
         def pad($n): tostring | if length >= $n then .[0:$n] else . + (" " * ($n - length)) end;
         def lpad($n): tostring | if length >= $n then . else (" " * ($n - length)) + . end;
-        def who: (.name + (if .kind == "bench" then " " + (.run[4:8] // "") + "-" + (.run[9:13] // "") + "/" + (.repetition // "") else " (" + .source + ")" end));
+        # Runs of one minute are told apart by the seconds.
+        ([$scores[] | select(.kind == "bench") | [.name, .run[0:13], .repetition]] | group_by(.) | map(select(length > 1) | .[0])) as $same_minute
+        | def who: (.name + (if .kind == "bench" then " " + (.run[4:8] // "") + "-"
+            + (([.name, .run[0:13], .repetition] as $me | if any($same_minute[]; . == $me) then .run[9:15] else .run[9:13] end) // "") + "/" + (.repetition // "") else " (" + .source + ")" end));
         def frac($o): if $o == null then "-" else "\($o.found)/\($o.total)" end;
         def ratio($a; $b): "\($a)/\($b)";
+        def missing($status): " " + $status + ", nothing to score";
         def tokens: if . == null or . == 0 then "-" elif . >= 1000000 then ((. / 100000 | floor) / 10 | tostring) + "M" else ((. / 1000 | floor) | tostring) + "k" end;
-        "Gold: \($gold[0].findings | length) findings\(if $gold[0].curated == true then "" else " (draft: curated is false)" end); ledger: \($ledger[0].entries | length) records, \([$ledger[0].entries[] | select(.reviewed != true)] | length) not reviewed",
+        # The name column fits the longest reviewer: a cut one would lose the run
+        # or the repetition that tells it apart.
+        ([$scores[] | who | length] + [("Reviewer" | length)] | max) as $width
+        # P0 has a column only when the gold list has one.
+        | any($gold[0].findings[]; .severity == "P0") as $has_p0
+        | "Gold: \($gold[0].findings | length) findings\(if $gold[0].curated == true then "" else " (draft: curated is false)" end); ledger: \($ledger[0].entries | length) records, \([$ledger[0].entries[] | select(.reviewed != true)] | length) not reviewed",
         "",
         "Primary review: what it finds",
-        ("Reviewer" | pad(30)) + " " + ("P1" | lpad(5)) + " " + ("P2" | lpad(5)) + " " + ("P3" | lpad(5)) + " " + ("Gold" | lpad(6))
+        ("Reviewer" | pad($width)) + (if $has_p0 then " " + ("P0" | lpad(5)) else "" end) + " " + ("P1" | lpad(5)) + " " + ("P2" | lpad(5)) + " " + ("P3" | lpad(5)) + " " + ("Gold" | lpad(6))
             + "  " + ("Sev =/^/v" | pad(10)) + " " + ("Extra T/F/U/?" | pad(14)) + " Sole / rare",
-        ($scores[] | select(.primary != null) | . as $s | .primary as $p
-         | (who | pad(30)) + " " + (frac($p.recall.P1) | lpad(5)) + " " + (frac($p.recall.P2) | lpad(5)) + " " + (frac($p.recall.P3) | lpad(5))
+        ($scores[] | select(.primary_status != null) | .primary as $p
+         | if $p == null then (who | pad($width)) + missing(.primary_status) else (who | pad($width)) + (if $has_p0 then " " + (frac($p.recall.P0) | lpad(5)) else "" end) + " " + (frac($p.recall.P1) | lpad(5)) + " " + (frac($p.recall.P2) | lpad(5)) + " " + (frac($p.recall.P3) | lpad(5))
            + " " + (ratio($p.gold_found; $p.gold_total) | lpad(6))
            + "  " + ("\($p.severity.exact)/\($p.severity.over)/\($p.severity.under)" | pad(10))
            + " " + ("\($p.extra["true"])/\($p.extra["false"])/\($p.extra.uncertain)/\($p.extra.unjudged)" | pad(14))
-           + " " + (($p.sole | join(",")) + (if ($p.rare | length) > 0 then " / " + ($p.rare | join(",")) else "" end))),
+           + " " + (($p.sole | join(",")) + (if ($p.rare | length) > 0 then " / " + ($p.rare | join(",")) else "" end)) end),
         "",
         "Cross-review: how it judges the golden records",
-        ("Reviewer" | pad(30)) + " " + ("Real gold C/U/R" | pad(16)) + " " + ("Sev =/^/v" | pad(10)) + " " + ("False R/U/C" | pad(12))
-            + " " + ("New real C/U/R" | pad(15)) + " " + ("Unsure C/U/R" | pad(13)) + " " + ("?" | lpad(3)) + " " + ("Out" | lpad(4)),
-        ($scores[] | select(.cross_review != null) | .cross_review as $c
-         | (who | pad(30)) + " " + ("\($c.gold.CONFIRMED)/\($c.gold.UNCERTAIN)/\($c.gold.REJECTED)" | pad(16))
+        ("Reviewer" | pad($width)) + " " + ("Real gold C/U/R" | pad(16)) + " " + ("Sev =/^/v" | pad(10)) + " " + ("False R/U/C" | pad(12))
+            + " " + ("New real C/U/R" | pad(15)) + " " + ("Unsure C/U/R" | pad(13)) + " " + ("?" | lpad(3)) + " " + ("Out" | lpad(4)) + " " + ("Answered" | lpad(8)),
+        ($scores[] | select(.cross_review_status != null) | .cross_review as $c
+         | if $c == null then (who | pad($width)) + missing(.cross_review_status) else (who | pad($width)) + " " + ("\($c.gold.CONFIRMED)/\($c.gold.UNCERTAIN)/\($c.gold.REJECTED)" | pad(16))
            + " " + ("\($c.severity.exact)/\($c.severity.over)/\($c.severity.under)" | pad(10))
            + " " + ("\($c["false"].REJECTED)/\($c["false"].UNCERTAIN)/\($c["false"].CONFIRMED)" | pad(12))
            + " " + ("\($c["true"].CONFIRMED)/\($c["true"].UNCERTAIN)/\($c["true"].REJECTED)" | pad(15))
            + " " + ("\($c.uncertain.CONFIRMED)/\($c.uncertain.UNCERTAIN)/\($c.uncertain.REJECTED)" | pad(13))
-           + " " + ($c.unjudged | lpad(3)) + " " + ($c.outside | lpad(4))),
+           + " " + ($c.unjudged | lpad(3)) + " " + ($c.outside | lpad(4))
+           + " " + ((if $c.coverage == null then "-" else ratio($c.coverage.answered; $c.coverage.expected) end) | lpad(8)) end),
         "",
         "Cost",
-        ($scores[] | select(.kind == "bench") | (who | pad(30)) + " " + ((.seconds // 0) / 60 | floor | tostring) + " min  " + (.tokens | tokens)),
+        ($scores[] | select(.kind == "bench") | (who | pad($width)) + " " + ((.seconds // 0) / 60 | floor | tostring) + " min  " + (.tokens | tokens)
+            + (if (.tokens_failed // 0) > 0 then ", " + (.tokens_failed | tokens) + " of it in failed attempts" else "" end)),
         "",
         "Sev =/^/v exact / over / under the gold severity.  Extra: records outside gold, T real, F false, U uncertain, ? unjudged.",
         "Sole / rare: gold findings no other / one other golden reviewer found.  C/U/R confirmed / uncertain / rejected.",
-        "? refs without a ledger entry yet: run bench-judge, then read ledger.json.  Out: refs to records outside the fixture."'
+        "? refs without a ledger entry yet: run bench-judge, then read ledger.json.  Out: refs to records outside the fixture.",
+        "Answered: records answered / given.  A record split into claims judged differently counts by its strongest part (C, U, R)."'
 }
 
 declare -a positional_arguments=()
@@ -16474,7 +16770,7 @@ while (( $# > 0 )); do
             ;;
         --repeat)
             (( $# >= 2 )) && [[ "$2" =~ ^[1-9][0-9]?$ ]] || die '--repeat requires a whole number from 1 to 99'
-            BENCH_REPEAT=$2
+            BENCH_REPEAT=$2 BENCH_REPEAT_GIVEN=true
             shift 2
             ;;
         --dry-run)
@@ -16584,7 +16880,7 @@ if [[ "$CONTRACT_TEST_MODE" != true && "$BENCH_MODE" != true && "$BENCH_JUDGE_MO
     die '--agent is only valid with contract-test, bench or bench-judge'
 fi
 [[ "$BENCH_FIXTURE_MODE" == true || ${#BENCH_SOURCES[@]} -eq 0 ]] || die '--from is only valid for the bench-fixture subcommand'
-[[ "$BENCH_MODE" == true || ( "$BENCH_REPEAT" == 1 && -z "$BENCH_GOLDEN_SELECTION" ) ]] \
+[[ "$BENCH_MODE" == true || ( "$BENCH_REPEAT_GIVEN" == false && -z "$BENCH_GOLDEN_SELECTION" ) ]] \
     || die '--repeat and --golden are only valid for the bench subcommand'
 [[ "$BENCH_MODE" == true || "$BENCH_JUDGE_MODE" == true || "$BENCH_DRY_RUN" == false ]] \
     || die '--dry-run is only valid for the bench and bench-judge subcommands'

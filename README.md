@@ -824,7 +824,8 @@ and the counting rules are described under "Reviewer statistics" in `docs/review
 the GitHub snapshot, the repository facts, the reviews of the models that took part (the golden
 reviews) and a draft list of the findings the PR really has. `review-pr bench` then runs only the
 candidate reviewer against it -- its primary review and its cross-review of the golden primaries --
-with no GitHub call, no partner reviewers and no final synthesis:
+with no partner reviewers, no final synthesis and no GitHub call (but the quota reading of a Copilot
+candidate, when `quota.copilot` is set):
 
 ```bash
 review-pr bench-fixture ~/review-pr-bench/repository-123 --from ~/review-pr/<repo>/<review>/work/<run>
