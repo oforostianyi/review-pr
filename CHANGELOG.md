@@ -4,6 +4,8 @@ All notable changes to `review-pr` are documented in this file. The project foll
 
 ## [Unreleased]
 
+## [1.32.1] - 2026-12-27
+
 ### Fixed
 
 - `REVIEW_PR_QUOTA_TIMEOUT_SECONDS=0`, or a value that is not a whole number, no longer leaves a
